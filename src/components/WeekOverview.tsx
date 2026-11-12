@@ -522,9 +522,29 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                           style={{ backgroundColor: taskColor }}
                         />
 
-                        {/* Activity Content Header */}
-                        <div className="flex items-start justify-between gap-1 pt-1 min-w-0">
-                          <div className="flex items-center gap-1.5 min-w-0">
+                        {/* Top-Right Corner Static Indicator Badges (Batch AI & Locked) - slightly smaller */}
+                        <div className="absolute top-1 right-1.5 flex items-center gap-0.5 pointer-events-none group-hover/task:opacity-0 transition-opacity z-10">
+                          {task.isBatchAi && (
+                            <span
+                              className="material-symbols-outlined text-[10px] text-[#2e4faa] dark:text-[#7d9eff] drop-shadow-2xs"
+                              title="Scheduled by Batch AI"
+                            >
+                              auto_awesome
+                            </span>
+                          )}
+                          {task.locked && (
+                            <span
+                              className="material-symbols-outlined text-[10px] text-[#2e4faa] dark:text-[#7d9eff] opacity-85"
+                              title="Locked in place"
+                            >
+                              lock
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Activity Content: Title always stays cleanly inside the determined box */}
+                        <div className="flex items-start justify-between gap-1 pt-1 min-w-0 pr-6">
+                          <div className="flex items-center gap-1.5 min-w-0 w-full overflow-hidden">
                             {/* Checkbox */}
                             <button
                               type="button"
@@ -544,7 +564,8 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                             </button>
 
                             <span
-                              className={`text-xs font-semibold truncate ${
+                              title={task.title}
+                              className={`text-[11px] sm:text-xs font-semibold truncate leading-tight block max-w-full ${
                                 task.completed
                                   ? 'line-through text-[#444748] dark:text-[#71717a]'
                                   : 'text-[#1b1c19] dark:text-white'
@@ -552,33 +573,13 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                             >
                               {task.title}
                             </span>
-
-                            {/* Batch AI sparkle indicator */}
-                            {task.isBatchAi && (
-                              <span
-                                className="material-symbols-outlined text-[12px] text-[#2e4faa] dark:text-[#7d9eff] shrink-0"
-                                title="Scheduled by Batch AI"
-                              >
-                                auto_awesome
-                              </span>
-                            )}
-
-                            {/* Locked subtle badge if activity is locked */}
-                            {task.locked && (
-                              <span
-                                className="material-symbols-outlined text-[13px] text-[#2e4faa] dark:text-[#7d9eff] shrink-0 opacity-80"
-                                title="Locked in place"
-                              >
-                                lock
-                              </span>
-                            )}
                           </div>
 
                           {/* Hover Action Icons:
                               1. Lock icon (shows closed lock if locked, open lock if unlocked)
                               2. Quick trash icon (for instant batch AI activity removal)
                               3. Three dots icon (opens Edit / Remove activity modal) */}
-                          <div className="opacity-0 group-hover/task:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity bg-white/95 dark:bg-[#1e1f24]/95 p-0.5 rounded-md shadow-sm border border-black/[0.06] dark:border-white/[0.08] z-20">
+                          <div className="opacity-0 group-hover/task:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity bg-white/95 dark:bg-[#1e1f24]/95 p-0.5 rounded-md shadow-sm border border-black/[0.06] dark:border-white/[0.08] absolute top-1 right-1 z-20">
                             {/* Lock Toggle Icon */}
                             <button
                               type="button"
@@ -625,17 +626,23 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                           </div>
                         </div>
 
-                        {/* Activity Footer: Time Range & Details */}
-                        <div className="flex items-center justify-between text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa] pt-0.5">
-                          <span>
-                            {task.time} – {task.endTime || minutesToTime(startMin + durMin)}
-                          </span>
-                          {task.category && (
-                            <span className="px-1 py-0.2 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[9px] font-semibold uppercase tracking-wider">
-                              {task.category}
+                        {/* Activity Footer: Time Range & Details (only for slots tall enough to prevent overflow) */}
+                        {heightPx >= 36 ? (
+                          <div className="flex items-center justify-between text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa] pt-0.5 overflow-hidden">
+                            <span className="truncate">
+                              {task.time} – {task.endTime || minutesToTime(startMin + durMin)}
                             </span>
-                          )}
-                        </div>
+                            {task.category && (
+                              <span className="px-1 py-0.2 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[9px] font-semibold uppercase tracking-wider shrink-0 ml-1">
+                                {task.category}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="text-[9px] font-mono text-[#444748] dark:text-[#a1a1aa] truncate opacity-80">
+                            {task.time}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

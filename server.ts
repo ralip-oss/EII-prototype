@@ -137,59 +137,67 @@ Please make the requested adjustments to the schedule while keeping unchanged ac
 }
 Produce a balanced, optimal weekly plan with start time ("HH:MM") and end time ("HH:MM"). Remember: afternoon activities MUST be at or after 12:00!`;
 
-    // Attempt Gemini call with gemini-3.8-flash
+    // Multi-model fallback cascade: starts with gemini-3.8-flash; if busy/overloaded, retries with gemini-3.1-flash-lite then gemini-flash-latest
+    const SCHEDULING_MODELS = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
     let scheduledResults: any[] = [];
     let reasoning = 'Activities balanced mindfully from current day onwards with no overlapping blocks.';
+    let successfulModel = '';
 
     if (process.env.GEMINI_API_KEY) {
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: userPrompt,
-          config: {
-            systemInstruction: systemPrompt,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                reasoning: {
-                  type: Type.STRING,
-                  description: 'Brief explanation of how activities were scheduled from today forward.',
-                },
-                scheduledActivities: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      dayId: { type: Type.STRING },
-                      dateKey: { type: Type.STRING },
-                      time: { type: Type.STRING, description: 'Start time in HH:MM format' },
-                      endTime: { type: Type.STRING, description: 'End time in HH:MM format' },
-                      duration: { type: Type.STRING, description: 'e.g. 15m, 30m, 45m, 1h' },
-                      repeat: { type: Type.STRING, description: 'once, weekly, monthly, or yearly' },
-                      category: { type: Type.STRING, description: 'Work, Focus, Health, Personal, or Errands' },
-                      notes: { type: Type.STRING, description: 'Helpful details or session focus' },
+      for (const modelName of SCHEDULING_MODELS) {
+        try {
+          console.log(`[Batch AI] Attempting scheduling with model: ${modelName}...`);
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: userPrompt,
+            config: {
+              systemInstruction: systemPrompt,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  reasoning: {
+                    type: Type.STRING,
+                    description: 'Brief explanation of how activities were scheduled from today forward.',
+                  },
+                  scheduledActivities: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        dayId: { type: Type.STRING },
+                        dateKey: { type: Type.STRING },
+                        time: { type: Type.STRING, description: 'Start time in HH:MM format' },
+                        endTime: { type: Type.STRING, description: 'End time in HH:MM format' },
+                        duration: { type: Type.STRING, description: 'e.g. 15m, 30m, 45m, 1h' },
+                        repeat: { type: Type.STRING, description: 'once, weekly, monthly, or yearly' },
+                        category: { type: Type.STRING, description: 'Work, Focus, Health, Personal, or Errands' },
+                        notes: { type: Type.STRING, description: 'Helpful details or session focus' },
+                      },
+                      required: ['title', 'dayId', 'dateKey', 'time', 'endTime', 'duration'],
                     },
-                    required: ['title', 'dayId', 'dateKey', 'time', 'endTime', 'duration'],
                   },
                 },
+                required: ['reasoning', 'scheduledActivities'],
               },
-              required: ['reasoning', 'scheduledActivities'],
             },
-          },
-        });
+          });
 
-        const parsed = JSON.parse(response.text || '{}');
-        if (parsed.scheduledActivities && Array.isArray(parsed.scheduledActivities)) {
-          // Filter to make 100% sure only eligible days are accepted
-          scheduledResults = parsed.scheduledActivities.filter((act: any) =>
-            eligibleDayIds.includes(act.dayId)
-          );
-          if (parsed.reasoning) reasoning = parsed.reasoning;
+          const parsed = JSON.parse(response.text || '{}');
+          if (parsed.scheduledActivities && Array.isArray(parsed.scheduledActivities) && parsed.scheduledActivities.length > 0) {
+            // Filter to make 100% sure only eligible days are accepted
+            scheduledResults = parsed.scheduledActivities.filter((act: any) =>
+              eligibleDayIds.includes(act.dayId)
+            );
+            if (parsed.reasoning) reasoning = parsed.reasoning;
+            successfulModel = modelName;
+            console.log(`[Batch AI] Succeeded with model: ${modelName} (${scheduledResults.length} sessions)`);
+            break;
+          }
+        } catch (geminiErr: any) {
+          console.warn(`[Batch AI] Model ${modelName} failed (${geminiErr?.message || geminiErr}). Retrying with next model...`);
         }
-      } catch (geminiErr) {
-        console.warn('Gemini call failed or timed out, using intelligent local scheduler:', geminiErr);
       }
     }
 
@@ -207,6 +215,7 @@ Produce a balanced, optimal weekly plan with start time ("HH:MM") and end time (
     return res.json({
       success: true,
       reasoning,
+      modelUsed: successfulModel || 'algorithmic-fallback',
       scheduledActivities: scheduledResults,
     });
   } catch (error: any) {
@@ -218,17 +227,19 @@ Produce a balanced, optimal weekly plan with start time ("HH:MM") and end time (
   }
 });
 
-// AI Endpoint: Parse Schedule from Uploaded Image
+// AI Endpoint: Parse Schedule from Uploaded Image with multi-model fallback & userDescription
 app.post('/api/gemini/parse-schedule-image', async (req, res) => {
   try {
     const {
       imageBase64,
       mimeType = 'image/jpeg',
+      userDescription = '',
       weekDays = [],
       currentDayId,
     }: {
       imageBase64: string;
       mimeType?: string;
+      userDescription?: string;
       weekDays?: WeekDaySummary[];
       currentDayId?: string;
     } = req.body;
@@ -240,154 +251,168 @@ app.post('/api/gemini/parse-schedule-image', async (req, res) => {
     // Clean base64 string
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
 
-    const ocrPrompt = `You are an expert schedule extraction AI. Analyze this image of a schedule or timetable carefully and extract EVERY SINGLE scheduled event, class, meeting, or activity.
+    const ocrPrompt = `You are an expert schedule extraction AI. Analyze this image of a schedule, timetable, syllabus, or calendar carefully and extract EVERY SINGLE scheduled event, class, meeting, study block, or activity present in the image.
+
+${userDescription ? `USER PROVIDED CONTEXT & INSTRUCTIONS:
+"${userDescription}"
+Carefully use this context to identify activities, verify days, or match course titles.` : ''}
 
 CRITICAL RULES:
-1. Extract ALL activities present (there are multiple in the image). Do not stop after finding just one.
-2. Be extremely precise: DO NOT add, guess, or hallucinate any activities, events, or times that are not visibly written in the image.
+1. EXTRACT ALL ACTIVITIES:
+   - Carefully inspect every column, row, table cell, or event block in the image.
+   - If there are multiple activities (e.g. 7 or more), extract ALL of them! DO NOT stop after finding just one.
+2. NO HALLUCINATIONS:
+   - Extract only what is visibly present in the image (or described by the user).
+   - DO NOT invent, guess, or add fake placeholder activities.
+3. DAYS OF THE WEEK:
+   - Check headers for day names in English (Mon, Tue, Wed, Thu, Fri, Sat, Sun) or Portuguese/Spanish (Seg, Ter, Qua, Qui, Sex, Sáb, Dom).
+   - Map strictly to: 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'.
+4. TIMES & DURATIONS:
+   - Extract 24-hour start time "HH:MM" (e.g. "09:00", "13:30", "15:00") and end time "HH:MM" (e.g. "10:30", "15:00", "16:30").
+   - If duration is not written, compute it from start and end times (e.g. "1h", "45m", "1h 30m").
 
 For each activity found:
-- title: concise title/name of the activity (e.g. "Linear Algebra", "Team Standup", "Gym Workout")
-- dayId: day of the week ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'). If days are not explicitly stated, infer them from column headers or assign logically.
-- time: start time formatted strictly as 24-hour "HH:MM" (e.g. "09:00", "13:30", "16:00")
-- endTime: end time formatted strictly as 24-hour "HH:MM" (e.g. "10:30", "14:15", "17:00")
-- duration: human duration string (e.g. "1h", "45m", "1h 30m", "15m")
+- title: concise title/name of the activity (e.g. "Calculus", "Physics Lab", "English Literature")
+- dayId: day of the week ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+- time: start time formatted strictly as 24-hour "HH:MM"
+- endTime: end time formatted strictly as 24-hour "HH:MM"
+- duration: duration string (e.g. "1h", "45m", "1h 30m", "15m")
 - repeat: repetition frequency ('once', 'weekly', 'monthly', or 'yearly'). Default to 'weekly' for recurring timetable entries.
 - locked: boolean (true if it's a fixed rigid class/work shift that shouldn't be moved, false otherwise)
 - category: Inferred category ('Focus', 'Work', 'Health', 'Personal', 'Class', 'Errands')
-- notes: any additional notes, room numbers, or details visible in the image for this item
+- notes: room number, professor, location, or details visible in the image
 
 Return clean JSON matching the schema.`;
 
+    // Multi-model fallback cascade for vision:
+    // 1. 'gemini-3.8-flash' (primary)
+    // 2. 'gemini-3.1-flash-lite' (high throughput, handles demand spikes)
+    // 3. 'gemini-flash-latest' (stable latest flash)
+    const VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
     let extractedActivities: any[] = [];
     let scheduleTitle = 'Extracted Weekly Schedule';
+    let successfulModel = '';
+    let lastError: any = null;
 
     if (process.env.GEMINI_API_KEY) {
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: ocrPrompt },
-                {
-                  inlineData: {
-                    data: cleanBase64,
-                    mimeType: mimeType || 'image/jpeg',
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                scheduleTitle: { type: Type.STRING },
-                extractedActivities: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      dayId: { type: Type.STRING },
-                      time: { type: Type.STRING },
-                      endTime: { type: Type.STRING },
-                      duration: { type: Type.STRING },
-                      repeat: { type: Type.STRING },
-                      locked: { type: Type.BOOLEAN },
-                      category: { type: Type.STRING },
-                      notes: { type: Type.STRING },
+      for (const modelName of VISION_MODELS) {
+        try {
+          console.log(`[Schedule OCR] Attempting image analysis with model: ${modelName}...`);
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { text: ocrPrompt },
+                  {
+                    inlineData: {
+                      data: cleanBase64,
+                      mimeType: mimeType || 'image/jpeg',
                     },
-                    required: ['title', 'dayId', 'time'],
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  scheduleTitle: { type: Type.STRING },
+                  extractedActivities: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        dayId: { type: Type.STRING },
+                        time: { type: Type.STRING },
+                        endTime: { type: Type.STRING },
+                        duration: { type: Type.STRING },
+                        repeat: { type: Type.STRING },
+                        locked: { type: Type.BOOLEAN },
+                        category: { type: Type.STRING },
+                        notes: { type: Type.STRING },
+                      },
+                      required: ['title', 'dayId', 'time'],
+                    },
                   },
                 },
+                required: ['extractedActivities'],
               },
-              required: ['extractedActivities'],
             },
-          },
-        });
-
-        const parsed = JSON.parse(response.text || '{}');
-        if (parsed.extractedActivities && Array.isArray(parsed.extractedActivities)) {
-          extractedActivities = parsed.extractedActivities.map((act: any) => {
-            const matchedDay = weekDays.find((w: any) => w.dayId === act.dayId);
-            return {
-              id: `ocr-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-              title: act.title || 'Scheduled Activity',
-              dayId: ALL_DAY_IDS.includes(act.dayId) ? act.dayId : (currentDayId || 'mon'),
-              dateKey: matchedDay?.dateKey,
-              time: act.time || '09:00',
-              endTime: act.endTime || '10:00',
-              duration: act.duration || '1h',
-              repeat: act.repeat || 'weekly',
-              locked: Boolean(act.locked),
-              category: act.category || 'Focus',
-              notes: act.notes || '',
-              completed: false,
-              status: 'todo',
-            };
           });
-          if (parsed.scheduleTitle) scheduleTitle = parsed.scheduleTitle;
+
+          const parsed = JSON.parse(response.text || '{}');
+          if (parsed.extractedActivities && Array.isArray(parsed.extractedActivities)) {
+            // Normalize dayId across English and Portuguese/Spanish abbreviations
+            const normalizeDay = (val: string): string => {
+              if (!val) return currentDayId || 'mon';
+              const s = val.toLowerCase().trim();
+              if (s.startsWith('mon') || s.startsWith('seg')) return 'mon';
+              if (s.startsWith('tue') || s.startsWith('ter')) return 'tue';
+              if (s.startsWith('wed') || s.startsWith('qua')) return 'wed';
+              if (s.startsWith('thu') || s.startsWith('qui')) return 'thu';
+              if (s.startsWith('fri') || s.startsWith('sex')) return 'fri';
+              if (s.startsWith('sat') || s.startsWith('sab') || s.startsWith('sáb')) return 'sat';
+              if (s.startsWith('sun') || s.startsWith('dom')) return 'sun';
+              return ALL_DAY_IDS.includes(s) ? s : (currentDayId || 'mon');
+            };
+
+            extractedActivities = parsed.extractedActivities.map((act: any, idx: number) => {
+              const normalizedDayId = normalizeDay(act.dayId);
+              const matchedDay = weekDays.find((w: any) => w.dayId === normalizedDayId);
+              return {
+                id: `ocr-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 6)}`,
+                title: act.title || 'Scheduled Activity',
+                dayId: normalizedDayId,
+                dateKey: matchedDay?.dateKey,
+                time: act.time || '09:00',
+                endTime: act.endTime || '10:00',
+                duration: act.duration || '1h',
+                repeat: act.repeat || 'weekly',
+                locked: Boolean(act.locked),
+                category: act.category || 'Focus',
+                notes: act.notes || '',
+                completed: false,
+                status: 'todo',
+              };
+            });
+
+            if (parsed.scheduleTitle) scheduleTitle = parsed.scheduleTitle;
+            successfulModel = modelName;
+            console.log(`[Schedule OCR] Succeeded with model: ${modelName} (${extractedActivities.length} activities extracted)`);
+            break; // Succeeded! Stop trying further models
+          }
+        } catch (err: any) {
+          lastError = err;
+          console.warn(`[Schedule OCR] Model ${modelName} failed (${err?.message || err}). Retrying with next model...`);
         }
-      } catch (err) {
-        console.warn('Gemini vision schedule parsing failed, using fallback parser:', err);
       }
     }
 
-    // Fallback demo parsing if no key or parsing failed
+    // Do NOT return hardcoded fake dummy tasks. If no activities found, return a clear message
     if (extractedActivities.length === 0) {
-      extractedActivities = [
-        {
-          id: `ocr-${Date.now()}-1`,
-          title: 'Morning Class / Team Standup',
-          dayId: currentDayId || 'mon',
-          time: '09:00',
-          endTime: '10:00',
-          duration: '1h',
-          repeat: 'weekly',
-          locked: true,
-          category: 'Focus',
-          notes: 'Extracted from timetable',
-          completed: false,
-          status: 'todo',
-        },
-        {
-          id: `ocr-${Date.now()}-2`,
-          title: 'Project Deep Work',
-          dayId: currentDayId || 'wed',
-          time: '14:00',
-          endTime: '15:30',
-          duration: '1h 30m',
-          repeat: 'weekly',
-          locked: false,
-          category: 'Work',
-          notes: 'Schedule block',
-          completed: false,
-          status: 'todo',
-        },
-        {
-          id: `ocr-${Date.now()}-3`,
-          title: 'Fitness / Gym Session',
-          dayId: 'fri',
-          time: '17:00',
-          endTime: '18:00',
-          duration: '1h',
-          repeat: 'weekly',
-          locked: false,
-          category: 'Health',
-          notes: 'End of week workout',
-          completed: false,
-          status: 'todo',
-        },
-      ];
+      const isDemandError =
+        lastError?.message?.includes('demand') ||
+        lastError?.message?.includes('503') ||
+        lastError?.message?.includes('RESOURCE_EXHAUSTED') ||
+        lastError?.status === 503 ||
+        lastError?.status === 429;
+
+      return res.status(422).json({
+        error: 'No activities detected',
+        message: isDemandError
+          ? 'AI services are experiencing high demand right now. Please try again in a few moments, or write a description in the text box below to help.'
+          : 'Could not clearly identify activities in this image. Please ensure times and activity names are legible, or provide details in the description box below.',
+      });
     }
 
     return res.json({
       success: true,
       scheduleTitle,
+      modelUsed: successfulModel,
       activities: extractedActivities,
     });
   } catch (error: any) {
@@ -402,6 +427,8 @@ Return clean JSON matching the schema.`;
 function parseDurationToMinutes(dur?: string): number {
   if (!dur) return 60;
   const str = dur.toLowerCase().trim();
+  const hmMatch = str.match(/(\d+(?:\.\d+)?)\s*h\s*(\d+)(?:m)?/);
+  if (hmMatch) return Math.round(parseFloat(hmMatch[1]) * 60) + parseInt(hmMatch[2], 10);
   let total = 0;
   const hMatch = str.match(/(\d+(?:\.\d+)?)\s*h/);
   if (hMatch) total += Math.round(parseFloat(hMatch[1]) * 60);

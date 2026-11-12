@@ -1,4 +1,4 @@
-import { DayId } from '../types';
+import { DayId, Task } from '../types';
 
 export interface CalendarDay {
   date: Date;
@@ -291,16 +291,28 @@ export function durationToMinutes(duration?: string, startTime?: string, endTime
   if (!duration) return 60; // default 1 hour
 
   const d = duration.toLowerCase().trim();
+
+  // match "1h30", "1h30m", "1h 30m"
+  const hmMatch = d.match(/(\d+(?:\.\d+)?)\s*h\s*(\d+)(?:m)?/);
+  if (hmMatch) {
+    return Math.round(parseFloat(hmMatch[1]) * 60) + parseInt(hmMatch[2], 10);
+  }
+
   let total = 0;
 
-  // match "2h", "1h 30m", "45m", "30m"
-  const hMatch = d.match(/(\d+)\s*h/);
+  // match "2h", "1.5h", "1h"
+  const hMatch = d.match(/(\d+(?:\.\d+)?)\s*h/);
   if (hMatch) {
-    total += parseInt(hMatch[1], 10) * 60;
+    total += Math.round(parseFloat(hMatch[1]) * 60);
   }
   const mMatch = d.match(/(\d+)\s*m/);
   if (mMatch) {
     total += parseInt(mMatch[1], 10);
+  }
+
+  if (total === 0) {
+    const rawNum = parseInt(d, 10);
+    if (!isNaN(rawNum)) total = rawNum;
   }
 
   return total > 0 ? total : 60;
@@ -338,4 +350,70 @@ export function getTaskColor(title?: string, customColor?: string): string {
     hash = (hash * 31 + normalized.charCodeAt(i)) >>> 0;
   }
   return TASK_COLOR_PALETTE[hash % TASK_COLOR_PALETTE.length];
+}
+
+/**
+ * Determines whether a task occurs on a specific calendar day.
+ * Recurring activities (weekly, monthly, yearly, daily) automatically appear on all future
+ * days/weeks/months/years that come on or after the starting date!
+ */
+export function isTaskScheduledForDay(
+  task: Task,
+  day: { dayId: DayId; dateKey: string; dayNumber?: number }
+): boolean {
+  if (!task || !day) return false;
+
+  const repeatMode = task.repeat || 'weekly';
+
+  // If task has a starting dateKey, activities should automatically be added to every day/week/month/year that comes after
+  if (task.dateKey && day.dateKey < task.dateKey) {
+    return false;
+  }
+
+  if (repeatMode === 'once') {
+    return task.dateKey ? task.dateKey === day.dateKey : task.dayId === day.dayId;
+  }
+
+  if (repeatMode === 'weekly') {
+    return task.dayId === day.dayId;
+  }
+
+  if (repeatMode === 'monthly') {
+    if (task.dateKey) {
+      const taskDayNum = parseInt(task.dateKey.split('-')[2], 10);
+      const targetDayNum = parseInt(day.dateKey.split('-')[2], 10);
+      return taskDayNum === targetDayNum;
+    }
+    return task.dayId === day.dayId;
+  }
+
+  if (repeatMode === 'yearly') {
+    if (task.dateKey) {
+      const taskMonthDay = task.dateKey.slice(5); // "MM-DD"
+      const targetMonthDay = day.dateKey.slice(5);
+      return taskMonthDay === targetMonthDay;
+    }
+    return task.dayId === day.dayId;
+  }
+
+  // Default to weekly repetition across all future weeks
+  return task.dayId === day.dayId;
+}
+
+/**
+ * Checks if a task is completed on a specific day / dateKey
+ */
+export function isTaskCompletedOnDay(task: Task, dateKey?: string): boolean {
+  if (!task) return false;
+  if (dateKey && task.completedDates && task.completedDates.includes(dateKey)) {
+    return true;
+  }
+  if (!task.repeat || task.repeat === 'once') {
+    return Boolean(task.completed);
+  }
+  // For recurring tasks, if completed on initial dateKey
+  if (dateKey && task.dateKey === dateKey && task.completed) {
+    return true;
+  }
+  return false;
 }

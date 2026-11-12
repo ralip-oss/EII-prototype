@@ -1,0 +1,77 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Catch-All Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(data) {
+      return isSignedIn() && ('userId' in data ? data.userId == request.auth.uid : true);
+    }
+
+    // Validation helper for Activity
+    function isValidActivity(data) {
+      return data.id is string && isValidId(data.id) &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             data.dayId is string && data.dayId in ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] &&
+             data.time is string && data.time.size() <= 10 &&
+             (!('category' in data) || (data.category is string && data.category.size() <= 50)) &&
+             (!('dateKey' in data) || (data.dateKey is string && data.dateKey.size() <= 30)) &&
+             (!('duration' in data) || (data.duration is string && data.duration.size() <= 20)) &&
+             (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 10)) &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('repeat' in data) || (data.repeat is string && data.repeat in ['once', 'weekly', 'monthly', 'yearly'])) &&
+             (!('userId' in data) || data.userId == request.auth.uid);
+    }
+
+    // Validation helper for Habit
+    function isValidHabit(data) {
+      return data.id is string && isValidId(data.id) &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 100 &&
+             data.category is string && data.category.size() <= 50 &&
+             (!('color' in data) || (data.color is string && data.color.size() <= 30)) &&
+             (!('userId' in data) || data.userId == request.auth.uid);
+    }
+
+    // Test connection document for connection healthcheck
+    match /test/{docId} {
+      allow read: if true;
+    }
+
+    // Activities Collection
+    match /activities/{activityId} {
+      allow get: if isSignedIn() && isOwner(existing());
+      allow list: if isSignedIn() && (resource == null || isOwner(resource.data));
+      allow create: if isSignedIn() && isValidId(activityId) && isValidActivity(incoming()) && isOwner(incoming());
+      allow update: if isSignedIn() && isValidId(activityId) && isValidActivity(incoming()) && isOwner(existing());
+      allow delete: if isSignedIn() && isValidId(activityId) && isOwner(existing());
+    }
+
+    // Habits Collection
+    match /habits/{habitId} {
+      allow get: if isSignedIn() && isOwner(existing());
+      allow list: if isSignedIn() && (resource == null || isOwner(resource.data));
+      allow create: if isSignedIn() && isValidId(habitId) && isValidHabit(incoming()) && isOwner(incoming());
+      allow update: if isSignedIn() && isValidId(habitId) && isValidHabit(incoming()) && isOwner(existing());
+      allow delete: if isSignedIn() && isValidId(habitId) && isOwner(existing());
+    }
+  }
+}

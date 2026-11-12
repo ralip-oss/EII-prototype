@@ -16,9 +16,9 @@ interface AiBatchScheduleModalProps {
 interface ActivityConfig {
   id: string;
   title: string;
-  frequency: number; // e.g. 3
-  duration: string; // "1h", "45m", "15m", or custom
-  customMinutes?: number; // min 5
+  frequency: number; // e.g. 1 to 7
+  duration: string; // "1h", "45m", "15m", "1h30", "2h", "3h", or custom
+  customMinutes?: number | '';
   isCustomDuration?: boolean;
   repeat?: 'once' | 'weekly' | 'monthly' | 'yearly';
   timePreference: 'anytime' | 'morning' | 'afternoon' | 'evening' | 'custom';
@@ -44,6 +44,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   const [aiReasoning, setAiReasoning] = useState('');
   const [proposedActivities, setProposedActivities] = useState<any[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
+  const [reviewViewMode, setReviewViewMode] = useState<'full-week' | 'by-group'>('full-week');
 
   // Dropdown expansion state for grouped arranged activities
   const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
@@ -51,6 +52,17 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   // User refinement changes box
   const [refinementText, setRefinementText] = useState('');
   const [showActiveBatchList, setShowActiveBatchList] = useState(false);
+
+  // Validation: Check if any activity has custom duration set to 0 or blank
+  const hasZeroTimeError = useMemo(() => {
+    return activities.some(
+      (act) =>
+        act.isCustomDuration &&
+        (act.customMinutes === '' ||
+          act.customMinutes === 0 ||
+          Number(act.customMinutes) === 0)
+    );
+  }, [activities]);
 
   // When opening batch AI again, always show the input page to add more activities
   useEffect(() => {
@@ -616,45 +628,53 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                       </button>
                     </div>
 
-                    {/* Frequency & Duration row */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {/* Frequency */}
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] font-semibold uppercase tracking-wider text-[#444748] dark:text-[#a1a1aa]">
-                          How many times this week?
-                        </label>
-                        <div className="flex items-center gap-1.5">
-                          {[1, 2, 3, 4, 5].map((num) => (
+                    {/* Frequency & Duration row: Compact vertical slider 1 to 7 + generous space for session durations */}
+                    <div className="flex flex-col sm:flex-row gap-3.5 items-stretch">
+                      {/* Compact Vertical Frequency Slider: 1 to 7 */}
+                      <div className="flex flex-col items-center justify-between p-2.5 rounded-xl bg-white dark:bg-[#18191d] border border-black/[0.05] dark:border-white/[0.06] shrink-0 w-full sm:w-24">
+                        <div className="flex flex-col items-center text-center pb-1">
+                          <label className="text-[10px] font-bold uppercase tracking-wider text-[#444748] dark:text-[#a1a1aa]">
+                            Repeats
+                          </label>
+                          <span className="text-xs font-mono font-bold text-[#2e4faa] dark:text-[#7d9eff]">
+                            {act.frequency}x / wk
+                          </span>
+                        </div>
+
+                        {/* Compact vertical step control from 7 down to 1 */}
+                        <div className="grid grid-cols-7 sm:grid-cols-1 gap-1 w-full py-1">
+                          {[7, 6, 5, 4, 3, 2, 1].map((num) => (
                             <button
                               key={num}
                               type="button"
                               onClick={() => handleUpdateConfig(act.id, { frequency: num })}
-                              className={`flex-1 py-1 rounded-lg text-xs font-semibold transition-all ${
+                              className={`py-1 rounded-md text-[11px] font-mono font-bold transition-all flex items-center justify-center ${
                                 act.frequency === num
-                                  ? 'bg-[#2e4faa] text-white shadow-xs'
-                                  : 'bg-white dark:bg-[#18191d] text-[#444748] dark:text-[#a1a1aa] border border-black/[0.04] dark:border-white/[0.05]'
+                                  ? 'bg-[#2e4faa] text-white shadow-xs scale-102'
+                                  : 'text-[#444748] dark:text-[#a1a1aa] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
                               }`}
+                              title={`${num} times this week`}
                             >
-                              {num}x
+                              <span>{num}x</span>
                             </button>
                           ))}
                         </div>
                       </div>
 
-                      {/* Duration (Supports durations shorter than 30m, from 5m+) */}
-                      <div className="flex flex-col gap-1.5">
+                      {/* Duration per session with generous space */}
+                      <div className="flex-1 flex flex-col gap-2">
                         <div className="flex items-center justify-between">
                           <label className="text-[11px] font-semibold uppercase tracking-wider text-[#444748] dark:text-[#a1a1aa]">
                             Duration per session
                           </label>
                           <span className="text-[10px] text-[#747878] dark:text-[#a1a1aa]">
-                            Custom (5m+)
+                            Pre-given or custom
                           </span>
                         </div>
 
-                        {/* Presets and Set Custom Time buttons */}
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {['15m', '30m', '45m', '1h'].map((d) => (
+                        {/* Pre-given times: 15m, 30m, 45m, 1h, 1h30, 2h, 3h + Set Custom Time */}
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {['15m', '30m', '45m', '1h', '1h30', '2h', '3h'].map((d) => (
                             <button
                               key={d}
                               type="button"
@@ -664,10 +684,10 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                                   duration: d,
                                 });
                               }}
-                              className={`flex-1 min-w-[46px] py-1 rounded-lg text-xs font-semibold transition-all ${
+                              className={`py-1.5 px-1.5 rounded-lg text-xs font-semibold font-mono transition-all text-center ${
                                 !act.isCustomDuration && act.duration === d
                                   ? 'bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] shadow-xs'
-                                  : 'bg-white dark:bg-[#18191d] text-[#444748] dark:text-[#a1a1aa] border border-black/[0.04] dark:border-white/[0.05]'
+                                  : 'bg-white dark:bg-[#18191d] text-[#444748] dark:text-[#a1a1aa] border border-black/[0.04] dark:border-white/[0.05] hover:text-[#1b1c19] dark:hover:text-white'
                               }`}
                             >
                               {d}
@@ -678,52 +698,64 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                             onClick={() => {
                               handleUpdateConfig(act.id, {
                                 isCustomDuration: true,
-                                customMinutes: act.customMinutes || 20,
-                                duration: `${act.customMinutes || 20}m`,
+                                customMinutes: act.customMinutes !== undefined ? act.customMinutes : 25,
+                                duration: `${act.customMinutes !== undefined ? act.customMinutes : 25}m`,
                               });
                             }}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 shrink-0 ${
+                            className={`py-1.5 px-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1 ${
                               act.isCustomDuration
                                 ? 'bg-[#2e4faa] text-white shadow-xs'
                                 : 'bg-white dark:bg-[#18191d] text-[#444748] dark:text-[#a1a1aa] border border-black/[0.04] dark:border-white/[0.05] hover:text-[#1b1c19] dark:hover:text-white'
                             }`}
                           >
                             <span className="material-symbols-outlined text-[13px]">tune</span>
-                            <span>Set Custom Time</span>
+                            <span>Custom</span>
                           </button>
                         </div>
 
-                        {/* Custom Time Details when Set Custom Time is active */}
+                        {/* Custom Time Details: Allows blank, displays warning if 0 */}
                         {act.isCustomDuration && (
-                          <div className="p-2.5 rounded-lg bg-white dark:bg-[#18191d] border border-black/[0.05] dark:border-white/[0.06] flex flex-col gap-2 animate-fadeIn">
+                          <div className="p-3 rounded-xl bg-white dark:bg-[#18191d] border border-black/[0.05] dark:border-white/[0.06] flex flex-col gap-2.5 animate-fadeIn">
                             <div className="flex items-center justify-between text-xs">
                               <span className="text-[11px] font-semibold text-[#1b1c19] dark:text-white flex items-center gap-1">
                                 <span className="material-symbols-outlined text-[14px] text-[#2e4faa]">timer</span>
-                                Custom Duration:
+                                Custom Duration (Minutes):
                               </span>
-                              <span className="font-mono text-xs font-bold text-[#2e4faa] dark:text-[#7d9eff]">
-                                {act.customMinutes || 15} min ({Math.floor((act.customMinutes || 15) / 60) > 0 ? `${Math.floor((act.customMinutes || 15) / 60)}h ` : ''}{(act.customMinutes || 15) % 60 > 0 ? `${(act.customMinutes || 15) % 60}m` : ''})
-                              </span>
+                              {act.customMinutes !== '' && act.customMinutes !== undefined && Number(act.customMinutes) > 0 && (
+                                <span className="font-mono text-xs font-bold text-[#2e4faa] dark:text-[#7d9eff]">
+                                  {act.customMinutes} min ({Math.floor(Number(act.customMinutes) / 60) > 0 ? `${Math.floor(Number(act.customMinutes) / 60)}h ` : ''}{Number(act.customMinutes) % 60 > 0 ? `${Number(act.customMinutes) % 60}m` : ''})
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-2">
-                              <div className="flex items-center gap-1.5 flex-1 bg-[#f5f3ee] dark:bg-[#25262c] px-2.5 py-1 rounded-md">
-                                <span className="text-[11px] text-[#444748] dark:text-[#a1a1aa] font-medium">Minutes:</span>
+                              <div className="flex items-center gap-2 flex-1 bg-[#f5f3ee] dark:bg-[#25262c] px-3 py-1.5 rounded-lg border border-black/[0.04] dark:border-white/[0.05]">
+                                <span className="text-[11px] text-[#444748] dark:text-[#a1a1aa] font-medium shrink-0">Duration:</span>
                                 <input
-                                  type="number"
-                                  min={5}
-                                  max={480}
-                                  step={5}
-                                  value={act.customMinutes || 15}
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={act.customMinutes === '' ? '' : (act.customMinutes ?? '')}
+                                  placeholder="0"
                                   onChange={(e) => {
-                                    const num = Math.max(5, parseInt(e.target.value, 10) || 5);
-                                    handleUpdateConfig(act.id, {
-                                      customMinutes: num,
-                                      duration: `${num}m`,
-                                    });
+                                    const raw = e.target.value;
+                                    if (raw === '') {
+                                      handleUpdateConfig(act.id, {
+                                        customMinutes: '',
+                                        duration: '0m',
+                                      });
+                                      return;
+                                    }
+                                    if (/^\d*$/.test(raw)) {
+                                      const num = parseInt(raw, 10);
+                                      handleUpdateConfig(act.id, {
+                                        customMinutes: isNaN(num) ? '' : num,
+                                        duration: isNaN(num) || num === 0 ? '0m' : `${num}m`,
+                                      });
+                                    }
                                   }}
-                                  className="w-full bg-transparent text-xs font-mono font-semibold text-center focus:outline-none"
+                                  className="w-full bg-transparent text-xs font-mono font-bold text-center focus:outline-none text-[#1b1c19] dark:text-white"
                                 />
+                                <span className="text-[11px] text-[#444748] dark:text-[#a1a1aa] font-medium shrink-0">mins</span>
                               </div>
 
                               {/* Steppers */}
@@ -731,14 +763,14 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const current = act.customMinutes || 15;
-                                    const next = Math.max(5, current - 5);
+                                    const current = typeof act.customMinutes === 'number' ? act.customMinutes : 0;
+                                    const next = Math.max(0, current - 5);
                                     handleUpdateConfig(act.id, {
                                       customMinutes: next,
                                       duration: `${next}m`,
                                     });
                                   }}
-                                  className="px-2 h-7 rounded bg-[#f5f3ee] dark:bg-[#25262c] flex items-center justify-center text-xs font-bold text-[#444748] dark:text-[#a1a1aa] hover:bg-black/[0.08]"
+                                  className="px-2.5 h-8 rounded-lg bg-[#f5f3ee] dark:bg-[#25262c] flex items-center justify-center text-xs font-bold text-[#444748] dark:text-[#a1a1aa] hover:bg-black/[0.08]"
                                   title="-5 min"
                                 >
                                   -5m
@@ -746,14 +778,14 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const current = act.customMinutes || 15;
+                                    const current = typeof act.customMinutes === 'number' ? act.customMinutes : 0;
                                     const next = current + 5;
                                     handleUpdateConfig(act.id, {
                                       customMinutes: next,
                                       duration: `${next}m`,
                                     });
                                   }}
-                                  className="px-2 h-7 rounded bg-[#f5f3ee] dark:bg-[#25262c] flex items-center justify-center text-xs font-bold text-[#444748] dark:text-[#a1a1aa] hover:bg-black/[0.08]"
+                                  className="px-2.5 h-8 rounded-lg bg-[#f5f3ee] dark:bg-[#25262c] flex items-center justify-center text-xs font-bold text-[#444748] dark:text-[#a1a1aa] hover:bg-black/[0.08]"
                                   title="+5 min"
                                 >
                                   +5m
@@ -761,9 +793,17 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                               </div>
                             </div>
 
+                            {/* Warning message if time is 0 or blank */}
+                            {(act.customMinutes === '' || act.customMinutes === 0 || Number(act.customMinutes) === 0) && (
+                              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/25 flex items-center gap-2 text-xs text-red-600 dark:text-red-400 font-semibold animate-fadeIn">
+                                <span className="material-symbols-outlined text-[16px] shrink-0">error</span>
+                                <span>Activity time can not be set to 0</span>
+                              </div>
+                            )}
+
                             {/* Preset chips including short durations */}
-                            <div className="flex items-center gap-1 flex-wrap">
-                              {[10, 15, 20, 25, 30, 45, 60, 90].map((mins) => (
+                            <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                              {[10, 15, 20, 25, 30, 45, 60, 90, 120].map((mins) => (
                                 <button
                                   key={mins}
                                   type="button"
@@ -774,9 +814,9 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                                     });
                                   }}
                                   className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold transition-all ${
-                                    (act.customMinutes || 15) === mins
+                                    act.customMinutes === mins
                                       ? 'bg-[#2e4faa] text-white'
-                                      : 'bg-[#f5f3ee] dark:bg-[#25262c] text-[#444748] dark:text-[#a1a1aa]'
+                                      : 'bg-[#f5f3ee] dark:bg-[#25262c] text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white'
                                   }`}
                                 >
                                   {mins}m
@@ -965,34 +1005,67 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                 </div>
 
                 <div className="p-3 bg-[#f5f3ee]/80 dark:bg-[#202126]/80 rounded-xl border border-black/[0.05] dark:border-white/[0.06] overflow-x-auto">
-                  <div className="grid grid-cols-7 gap-2 min-w-[560px]">
+                  <div className="grid grid-cols-7 gap-2 min-w-[620px]">
                     {weekDays.map((day) => {
+                      const todayId = getTodayDayId();
+                      const dayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(day.dayId);
+                      const todayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(todayId);
+                      const isPast = todayIdx !== -1 && dayIdx < todayIdx;
+                      const isToday = day.dayId === todayId;
+
                       const dayProposed = proposedActivities.filter((a) => a.dayId === day.dayId);
                       const dayExisting = existingActivities.filter((a) => a.dayId === day.dayId);
 
                       return (
                         <div
                           key={day.dayId}
-                          className="flex flex-col gap-1.5 bg-white dark:bg-[#18191d] rounded-lg p-2 border border-black/[0.04] dark:border-white/[0.05] min-h-[120px]"
+                          className={`flex flex-col gap-1.5 rounded-lg p-2 border min-h-[140px] transition-all ${
+                            isToday
+                              ? 'bg-white dark:bg-[#18191d] border-[#2e4faa]/40 ring-1 ring-[#2e4faa]/20 shadow-xs'
+                              : isPast
+                              ? 'bg-[#f0eee9]/60 dark:bg-[#1a1b20]/60 border-black/[0.04] dark:border-white/[0.04]'
+                              : 'bg-white dark:bg-[#18191d] border-black/[0.04] dark:border-white/[0.05]'
+                          }`}
                         >
                           <div className="flex items-center justify-between pb-1 border-b border-black/[0.04] dark:border-white/[0.05]">
-                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#1b1c19] dark:text-white">
-                              {day.shortName}
-                            </span>
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-[#1b1c19] dark:text-white">
+                                {day.shortName}
+                              </span>
+                              {isToday && (
+                                <span className="text-[7px] px-1 py-0.2 rounded bg-[#2e4faa] text-white font-bold">
+                                  Today
+                                </span>
+                              )}
+                              {isPast && (
+                                <span className="text-[7px] px-1 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.08] text-[#747878] dark:text-[#a1a1aa] font-semibold">
+                                  Past
+                                </span>
+                              )}
+                            </div>
                             <span className="text-[9px] font-mono text-[#747878] dark:text-[#a1a1aa]">
                               {day.dayNumber}
                             </span>
                           </div>
 
                           <div className="flex flex-col gap-1 flex-1">
-                            {/* Existing subtle badges */}
+                            {/* Existing activities clearly styled with their real colors */}
                             {dayExisting.map((act) => (
                               <div
                                 key={act.id}
-                                className="px-1.5 py-0.5 rounded bg-black/[0.03] dark:bg-white/[0.04] text-[9px] text-[#747878] dark:text-[#a1a1aa] truncate"
-                                title={`Existing: ${act.title} (${act.time})`}
+                                className="px-1.5 py-1 rounded text-[9px] font-medium text-[#1b1c19] dark:text-white flex flex-col gap-0.5 border-l-2 bg-black/[0.03] dark:bg-white/[0.04] shadow-2xs"
+                                style={{ borderLeftColor: act.color || getTaskColor(act.title) }}
+                                title={`Existing: ${act.title} (${act.time} - ${act.endTime || ''})`}
                               >
-                                {act.time} {act.title}
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-semibold truncate">{act.title}</span>
+                                  <span className="text-[7px] uppercase px-1 rounded bg-black/[0.06] dark:bg-white/[0.08] text-[#747878] dark:text-[#a1a1aa] shrink-0 font-bold">
+                                    Existing
+                                  </span>
+                                </div>
+                                <span className="font-mono text-[8px] text-[#747878] dark:text-[#a1a1aa]">
+                                  {act.time}{act.endTime ? `–${act.endTime}` : ''}
+                                </span>
                               </div>
                             ))}
 
@@ -1007,7 +1080,12 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                                 }}
                                 title={`${act.title} (${act.time} - ${act.endTime})`}
                               >
-                                <span className="font-bold truncate">{act.title}</span>
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-bold truncate">{act.title}</span>
+                                  <span className="text-[7px] uppercase px-1 rounded bg-[#2e4faa] text-white shrink-0 font-bold">
+                                    New AI
+                                  </span>
+                                </div>
                                 <span className="font-mono text-[8px] opacity-75">
                                   {act.time}–{act.endTime}
                                 </span>
@@ -1016,7 +1094,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
 
                             {dayProposed.length === 0 && dayExisting.length === 0 && (
                               <span className="text-[8px] text-[#a1a1aa] dark:text-[#52525b] italic text-center py-4">
-                                Free
+                                {isPast ? 'No activities' : 'Free'}
                               </span>
                             )}
                           </div>
@@ -1027,12 +1105,36 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                 </div>
               </div>
 
-              {/* ARRANGED ACTIVITIES: GROUPED ACCORDION VIEW */}
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <span className="text-xs font-semibold text-[#1b1c19] dark:text-white">
-                    Arranged Activities ({groupedProposedActivities.length} unique activities, {proposedActivities.length} sessions)
-                  </span>
+              {/* View Switcher: Complete 7-Day Week vs Grouped by Activity */}
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between flex-wrap gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
+                  <div className="flex items-center gap-1 p-1 bg-black/[0.04] dark:bg-white/[0.05] rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setReviewViewMode('full-week')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                        reviewViewMode === 'full-week'
+                          ? 'bg-white dark:bg-[#18191d] text-[#1b1c19] dark:text-white shadow-xs'
+                          : 'text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">calendar_view_week</span>
+                      <span>Complete 7-Day Week Breakdown</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReviewViewMode('by-group')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                        reviewViewMode === 'by-group'
+                          ? 'bg-white dark:bg-[#18191d] text-[#1b1c19] dark:text-white shadow-xs'
+                          : 'text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[15px]">category</span>
+                      <span>By Activity Group ({groupedProposedActivities.length})</span>
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     onClick={handleDiscardAllProposed}
@@ -1043,111 +1145,254 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                   </button>
                 </div>
 
-                <div className="flex flex-col gap-2">
-                  {groupedProposedActivities.map((group) => {
-                    const isExpanded = !!expandedActivities[group.key];
+                {/* VIEW 1: COMPLETE 7-DAY WEEK BREAKDOWN (Shows Mon to Sun so user knows exactly what each day looks like) */}
+                {reviewViewMode === 'full-week' && (
+                  <div className="flex flex-col gap-2.5">
+                    <div className="p-3 rounded-xl bg-[#2e4faa]/5 dark:bg-[#2e4faa]/10 border border-[#2e4faa]/15 text-xs text-[#2e4faa] dark:text-[#7d9eff] flex items-center justify-between">
+                      <span className="flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[16px]">info</span>
+                        <span>Complete view of all 7 days: earlier days show existing activities; days from today onward include new AI sessions.</span>
+                      </span>
+                    </div>
 
-                    return (
-                      <div
-                        key={group.key}
-                        className="rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-[#fbf9f4] dark:bg-[#1f2025] overflow-hidden transition-all shadow-xs"
-                      >
-                        {/* Header card button */}
-                        <button
-                          type="button"
-                          onClick={() => toggleActivityExpand(group.key)}
-                          className="w-full p-3.5 flex items-center justify-between text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
+                    <div className="flex flex-col gap-2">
+                      {weekDays.map((day) => {
+                        const todayId = getTodayDayId();
+                        const dayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(day.dayId);
+                        const todayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(todayId);
+                        const isPast = todayIdx !== -1 && dayIdx < todayIdx;
+                        const isToday = day.dayId === todayId;
+
+                        const dayExisting = existingActivities.filter((a) => a.dayId === day.dayId);
+                        const dayProposed = proposedActivities.filter((a) => a.dayId === day.dayId);
+
+                        // Combine and sort chronologically by time
+                        const combined = [
+                          ...dayExisting.map((a) => ({ ...a, isProposed: false })),
+                          ...dayProposed.map((a, pIdx) => ({ ...a, isProposed: true, pIndex: pIdx })),
+                        ].sort((a, b) => {
+                          const aTime = a.time || '00:00';
+                          const bTime = b.time || '00:00';
+                          return aTime.localeCompare(bTime);
+                        });
+
+                        return (
+                          <div
+                            key={day.dayId}
+                            className={`p-3.5 rounded-xl border transition-all ${
+                              isToday
+                                ? 'bg-[#2e4faa]/5 dark:bg-[#2e4faa]/10 border-[#2e4faa]/30 shadow-xs'
+                                : isPast
+                                ? 'bg-[#fbf9f4]/60 dark:bg-[#1a1b20]/60 border-black/[0.04] dark:border-white/[0.05]'
+                                : 'bg-white dark:bg-[#18191d] border-black/[0.05] dark:border-white/[0.06] shadow-xs'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between pb-2 mb-2 border-b border-black/[0.04] dark:border-white/[0.05]">
+                              <div className="flex items-center gap-2">
+                                <span className="font-headline font-semibold text-xs sm:text-sm text-[#1b1c19] dark:text-white">
+                                  {day.dayName}, {day.monthName} {day.dayNumber}
+                                </span>
+                                {isToday && (
+                                  <span className="px-2 py-0.5 rounded-md bg-[#2e4faa] text-white text-[10px] font-bold">
+                                    TODAY
+                                  </span>
+                                )}
+                                {isPast && (
+                                  <span className="px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.06] text-[#747878] dark:text-[#a1a1aa] text-[10px] font-semibold">
+                                    Past / Unchanged
+                                  </span>
+                                )}
+                                {!isToday && !isPast && (
+                                  <span className="px-2 py-0.5 rounded-md bg-[#006b5e]/15 text-[#006b5e] dark:text-[#8df1de] text-[10px] font-semibold">
+                                    Scheduled
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[11px] text-[#747878] dark:text-[#a1a1aa] font-mono">
+                                {combined.length} {combined.length === 1 ? 'activity' : 'activities'}
+                              </span>
+                            </div>
+
+                            {combined.length === 0 ? (
+                              <p className="text-xs text-[#a1a1aa] dark:text-[#52525b] italic py-1">
+                                {isPast ? 'No activities were scheduled on this day' : 'Free day — no activities scheduled'}
+                              </p>
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {combined.map((item: any, i: number) => {
+                                  const color = item.color || getTaskColor(item.title);
+                                  return (
+                                    <div
+                                      key={i}
+                                      className={`p-2.5 rounded-lg flex items-center justify-between gap-2 border text-xs ${
+                                        item.isProposed
+                                          ? 'bg-white dark:bg-[#202126] border-[#2e4faa]/30 shadow-2xs'
+                                          : 'bg-[#f5f3ee]/60 dark:bg-[#22242a]/60 border-black/[0.04] dark:border-white/[0.05]'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                                          style={{ backgroundColor: color }}
+                                        />
+                                        <div className="flex flex-col min-w-0">
+                                          <div className="flex items-center gap-1.5 min-w-0">
+                                            <span className="font-semibold text-[#1b1c19] dark:text-white truncate">
+                                              {item.title}
+                                            </span>
+                                            {item.isProposed ? (
+                                              <span className="px-1.5 py-0.2 rounded text-[8px] font-bold bg-[#2e4faa]/15 text-[#2e4faa] dark:text-[#7d9eff] uppercase tracking-wider shrink-0">
+                                                New AI
+                                              </span>
+                                            ) : (
+                                              <span className="px-1.5 py-0.2 rounded text-[8px] font-semibold bg-black/[0.05] dark:bg-white/[0.06] text-[#747878] dark:text-[#a1a1aa] uppercase tracking-wider shrink-0">
+                                                Existing
+                                              </span>
+                                            )}
+                                          </div>
+                                          <span className="text-[10px] font-mono text-[#747878] dark:text-[#a1a1aa]">
+                                            {item.time} – {item.endTime || 'end'} {item.duration ? `(${item.duration})` : ''}
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      {item.isProposed && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const matchIdx = proposedActivities.findIndex(
+                                              (p) => p.dayId === item.dayId && p.time === item.time && p.title === item.title
+                                            );
+                                            if (matchIdx !== -1) {
+                                              handleRemoveProposedSession(matchIdx);
+                                            }
+                                          }}
+                                          className="w-5 h-5 rounded flex items-center justify-center text-red-500 hover:bg-red-500/10 text-xs shrink-0"
+                                          title="Remove this proposed session"
+                                        >
+                                          ✕
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* VIEW 2: GROUPED BY ACTIVITY ACCORDION */}
+                {reviewViewMode === 'by-group' && (
+                  <div className="flex flex-col gap-2">
+                    {groupedProposedActivities.map((group) => {
+                      const isExpanded = !!expandedActivities[group.key];
+
+                      return (
+                        <div
+                          key={group.key}
+                          className="rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-[#fbf9f4] dark:bg-[#1f2025] overflow-hidden transition-all shadow-xs"
                         >
-                          <div className="flex items-center gap-3">
-                            <span
-                              className="w-3 h-3 rounded-full shrink-0 shadow-2xs"
-                              style={{ backgroundColor: group.color }}
-                            />
-                            <div className="flex flex-col">
-                              <span className="font-headline font-semibold text-xs sm:text-sm text-[#1b1c19] dark:text-white">
-                                {group.title}
+                          {/* Header card button */}
+                          <button
+                            type="button"
+                            onClick={() => toggleActivityExpand(group.key)}
+                            className="w-full p-3.5 flex items-center justify-between text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
+                          >
+                            <div className="flex items-center gap-3">
+                              <span
+                                className="w-3 h-3 rounded-full shrink-0 shadow-2xs"
+                                style={{ backgroundColor: group.color }}
+                              />
+                              <div className="flex flex-col">
+                                <span className="font-headline font-semibold text-xs sm:text-sm text-[#1b1c19] dark:text-white">
+                                  {group.title}
+                                </span>
+                                <span className="text-[11px] text-[#747878] dark:text-[#a1a1aa]">
+                                  {group.count} {group.count === 1 ? 'session' : 'sessions'} scheduled across the week
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRemoveProposedGroup(group.key);
+                                }}
+                                className="text-xs text-red-500 hover:text-red-600 font-semibold px-2 py-1 rounded hover:bg-red-500/10 transition-colors"
+                                title="Remove all sessions of this activity"
+                              >
+                                Remove
+                              </button>
+                              <span className="px-2 py-0.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa]">
+                                {isExpanded ? 'Hide schedule' : 'View schedule'}
                               </span>
-                              <span className="text-[11px] text-[#747878] dark:text-[#a1a1aa]">
-                                {group.count} {group.count === 1 ? 'session' : 'sessions'} scheduled across the week
+                              <span
+                                className={`material-symbols-outlined text-[20px] text-[#747878] transition-transform duration-200 ${
+                                  isExpanded ? 'rotate-180' : ''
+                                }`}
+                              >
+                                keyboard_arrow_down
                               </span>
                             </div>
-                          </div>
+                          </button>
 
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleRemoveProposedGroup(group.key);
-                              }}
-                              className="text-xs text-red-500 hover:text-red-600 font-semibold px-2 py-1 rounded hover:bg-red-500/10 transition-colors"
-                              title="Remove all sessions of this activity"
-                            >
-                              Remove
-                            </button>
-                            <span className="px-2 py-0.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa]">
-                              {isExpanded ? 'Hide schedule' : 'View schedule'}
-                            </span>
-                            <span
-                              className={`material-symbols-outlined text-[20px] text-[#747878] transition-transform duration-200 ${
-                                isExpanded ? 'rotate-180' : ''
-                              }`}
-                            >
-                              keyboard_arrow_down
-                            </span>
-                          </div>
-                        </button>
+                          {/* Collapsible Dropdown Menu with Scheduled Dates & Times */}
+                          {isExpanded && (
+                            <div className="p-3 pt-0 border-t border-black/[0.04] dark:border-white/[0.05] bg-white dark:bg-[#18191d] flex flex-col gap-2 animate-fadeIn">
+                              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#747878] dark:text-[#a1a1aa] pt-2 px-1">
+                                Scheduled Dates & Times:
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {group.items.map((session, sIdx) => {
+                                  const matchedDay = weekDays.find((d) => d.dayId === session.dayId);
+                                  const dayStr = matchedDay ? matchedDay.fullDateStr : session.dayId.toUpperCase();
 
-                        {/* Collapsible Dropdown Menu with Scheduled Dates & Times */}
-                        {isExpanded && (
-                          <div className="p-3 pt-0 border-t border-black/[0.04] dark:border-white/[0.05] bg-white dark:bg-[#18191d] flex flex-col gap-2 animate-fadeIn">
-                            <div className="text-[10px] font-semibold uppercase tracking-wider text-[#747878] dark:text-[#a1a1aa] pt-2 px-1">
-                              Scheduled Dates & Times:
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              {group.items.map((session, sIdx) => {
-                                const matchedDay = weekDays.find((d) => d.dayId === session.dayId);
-                                const dayStr = matchedDay ? matchedDay.fullDateStr : session.dayId.toUpperCase();
-
-                                return (
-                                  <div
-                                    key={sIdx}
-                                    className="p-2.5 rounded-lg bg-[#fbf9f4] dark:bg-[#202126] border border-black/[0.04] dark:border-white/[0.05] flex items-center justify-between text-xs"
-                                  >
-                                    <div className="flex flex-col gap-0.5">
-                                      <span className="font-semibold text-[#1b1c19] dark:text-white">
-                                        {dayStr}
-                                      </span>
-                                      <span className="text-[11px] font-mono text-[#747878] dark:text-[#a1a1aa]">
-                                        {session.time} – {session.endTime}
-                                      </span>
+                                  return (
+                                    <div
+                                      key={sIdx}
+                                      className="p-2.5 rounded-lg bg-[#fbf9f4] dark:bg-[#202126] border border-black/[0.04] dark:border-white/[0.05] flex items-center justify-between text-xs"
+                                    >
+                                      <div className="flex flex-col gap-0.5">
+                                        <span className="font-semibold text-[#1b1c19] dark:text-white">
+                                          {dayStr}
+                                        </span>
+                                        <span className="text-[11px] font-mono text-[#747878] dark:text-[#a1a1aa]">
+                                          {session.time} – {session.endTime}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-2">
+                                        <span className="px-2 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[10px] font-mono text-[#444748] dark:text-[#d1d5db]">
+                                          {session.duration}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const actualIdx = proposedActivities.findIndex((p) => p === session);
+                                            if (actualIdx !== -1) handleRemoveProposedSession(actualIdx);
+                                          }}
+                                          className="p-1 text-red-500 hover:bg-red-500/10 rounded transition-colors"
+                                          title="Remove this session"
+                                        >
+                                          <span className="material-symbols-outlined text-[15px]">delete</span>
+                                        </button>
+                                      </div>
                                     </div>
-                                    <div className="flex items-center gap-2">
-                                      <span className="px-2 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[10px] font-mono text-[#444748] dark:text-[#d1d5db]">
-                                        {session.duration}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          const actualIdx = proposedActivities.findIndex((p) => p === session);
-                                          if (actualIdx !== -1) handleRemoveProposedSession(actualIdx);
-                                        }}
-                                        className="p-1 text-red-500 hover:bg-red-500/10 rounded transition-colors"
-                                        title="Remove this session"
-                                      >
-                                        <span className="material-symbols-outlined text-[15px]">delete</span>
-                                      </button>
-                                    </div>
-                                  </div>
-                                );
-                              })}
+                                  );
+                                })}
+                              </div>
                             </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* USER REFINEMENT / REQUESTED CHANGES BOX */}
@@ -1227,24 +1472,38 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               >
                 ← Back
               </button>
-              <button
-                type="button"
-                disabled={isLoading}
-                onClick={handleRunAiScheduling}
-                className="px-5 py-2.5 rounded-xl bg-[#2e4faa] hover:bg-[#25418f] text-white font-headline font-semibold text-xs hover:opacity-95 active:scale-95 transition-all shadow-xs flex items-center gap-2"
-              >
-                {isLoading ? (
-                  <>
-                    <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>AI Arranging Schedule...</span>
-                  </>
-                ) : (
-                  <>
-                    <span className="material-symbols-outlined text-[16px]">auto_awesome</span>
-                    <span>Arrange with AI</span>
-                  </>
+
+              <div className="flex items-center gap-3">
+                {hasZeroTimeError && (
+                  <span className="text-xs font-semibold text-red-600 dark:text-red-400 flex items-center gap-1.5 animate-fadeIn">
+                    <span className="material-symbols-outlined text-[16px]">error</span>
+                    <span>Activity time can not be set to 0</span>
+                  </span>
                 )}
-              </button>
+                <button
+                  type="button"
+                  disabled={isLoading || hasZeroTimeError}
+                  onClick={handleRunAiScheduling}
+                  className={`px-5 py-2.5 rounded-xl font-headline font-semibold text-xs transition-all shadow-xs flex items-center gap-2 ${
+                    hasZeroTimeError
+                      ? 'bg-neutral-300 dark:bg-neutral-700 text-neutral-500 cursor-not-allowed opacity-60'
+                      : 'bg-[#2e4faa] hover:bg-[#25418f] text-white hover:opacity-95 active:scale-95 cursor-pointer'
+                  }`}
+                  title={hasZeroTimeError ? 'Fix 0-minute activity durations before proceeding' : 'Arrange with AI'}
+                >
+                  {isLoading ? (
+                    <>
+                      <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <span>AI Arranging Schedule...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined text-[16px]">auto_awesome</span>
+                      <span>Arrange with AI</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </>
           )}
 

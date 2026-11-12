@@ -1,0 +1,58 @@
+{
+  "entities": {
+    "Activity": {
+      "title": "Activity",
+      "description": "A scheduled weekly activity, calendar block, or pacing session",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "dayId": { "type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] },
+        "dateKey": { "type": "string", "maxLength": 30 },
+        "time": { "type": "string", "maxLength": 10 },
+        "endTime": { "type": "string", "maxLength": 10 },
+        "duration": { "type": "string", "maxLength": 20 },
+        "category": { "type": "string", "maxLength": 50 },
+        "completed": { "type": "boolean" },
+        "completedDates": { "type": "array" },
+        "status": { "type": "string", "enum": ["todo", "active", "completed"] },
+        "color": { "type": "string", "maxLength": 30 },
+        "locked": { "type": "boolean" },
+        "repeat": { "type": "string", "enum": ["once", "weekly", "monthly", "yearly"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "isBatchAi": { "type": "boolean" },
+        "isUploadedSchedule": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "title", "dayId", "time"]
+    },
+    "Habit": {
+      "title": "Habit",
+      "description": "Tactile habit stick for mindful ritual pacing",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 50 },
+        "color": { "type": "string", "maxLength": 30 },
+        "completedDays": { "type": "object" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "title", "category"]
+    }
+  },
+  "firestore": {
+    "/activities/{activityId}": {
+      "schema": "Activity",
+      "description": "Collection of all user activities and recurring timetable sessions"
+    },
+    "/habits/{habitId}": {
+      "schema": "Habit",
+      "description": "Collection of all user tactile habit sticks"
+    }
+  }
+}

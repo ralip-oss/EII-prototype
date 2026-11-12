@@ -300,6 +300,27 @@ export default function App() {
     });
   };
 
+  const handleUploadScheduleActivities = (newActivities: Task[]) => {
+    setTasks((prev) => {
+      const updated = [...prev];
+      newActivities.forEach((newAct) => {
+        const normTitle = newAct.title.trim().toLowerCase();
+        const existingSameTitle = updated.find(
+          (t) => t.title.trim().toLowerCase() === normTitle
+        );
+        const color =
+          existingSameTitle?.color || newAct.color || getTaskColor(newAct.title);
+        updated.push({
+          ...newAct,
+          isBatchAi: false,
+          isUploadedSchedule: true,
+          color,
+        });
+      });
+      return updated;
+    });
+  };
+
   const handleRemoveAllBatchActivities = () => {
     setTasks((prev) => prev.filter((t) => !t.isBatchAi));
   };
@@ -480,7 +501,7 @@ export default function App() {
       <UploadScheduleModal
         isOpen={isUploadScheduleOpen}
         onClose={() => setIsUploadScheduleOpen(false)}
-        onAddBatchActivities={handleBatchAddActivities}
+        onAddBatchActivities={handleUploadScheduleActivities}
         weekDays={weekDays}
       />
 

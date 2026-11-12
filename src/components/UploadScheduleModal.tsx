@@ -42,6 +42,7 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
   const [step, setStep] = useState<'upload' | 'review'>('upload');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+  const [userDescription, setUserDescription] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [scheduleTitle, setScheduleTitle] = useState('Extracted Schedule');
@@ -83,6 +84,7 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
       const payload = {
         imageBase64: imagePreviewUrl,
         mimeType: selectedFile.type || 'image/jpeg',
+        userDescription: userDescription.trim(),
         currentDayId: todayId,
         weekDays: weekDays.map((w) => ({
           dayId: w.dayId,
@@ -292,6 +294,35 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Optional Description / Instructions Text Box to help the AI */}
+              <div className="flex flex-col gap-1.5 pt-1">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="scheduleDescription"
+                    className="text-xs font-semibold text-[#1b1c19] dark:text-white flex items-center gap-1.5"
+                  >
+                    <span className="material-symbols-outlined text-[16px] text-[#2e4faa] dark:text-[#7d9eff]">
+                      edit_note
+                    </span>
+                    <span>Help AI Analyze (Optional Description)</span>
+                  </label>
+                  <span className="text-[10px] text-[#747878] dark:text-[#a1a1aa]">
+                    Activities count, days, or details
+                  </span>
+                </div>
+                <textarea
+                  id="scheduleDescription"
+                  value={userDescription}
+                  onChange={(e) => setUserDescription(e.target.value)}
+                  placeholder="e.g. There are 7 activities: Math, Physics, Chemistry, History, English, Biology, Art. Classes are Monday to Friday between 8:00 and 16:00. The colored blocks are..."
+                  rows={3}
+                  className="w-full p-3 rounded-xl bg-[#f5f3ee] dark:bg-[#202126] border border-black/[0.06] dark:border-white/[0.08] text-xs text-[#1b1c19] dark:text-white placeholder:text-[#444748]/50 focus:outline-none focus:ring-1 focus:ring-[#2e4faa] transition-all resize-none font-normal"
+                />
+                <p className="text-[11px] text-[#747878] dark:text-[#a1a1aa]">
+                  Mention how many activities are in the image, specific names, or days to guide the AI and prevent missed or hallucinated items.
+                </p>
+              </div>
 
               {errorMessage && (
                 <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-600 dark:text-red-400">

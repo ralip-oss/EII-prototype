@@ -29,6 +29,9 @@ export interface Task {
   quietReminder?: boolean;
   isArchived?: boolean;
   isBatchAi?: boolean;
+  isUploadedSchedule?: boolean;
+  userId?: string;
+  completedDates?: string[]; // Date keys for individual recurring completions
 }
 
 export interface DayInfo {
@@ -48,6 +51,7 @@ export interface DayInfo {
 
 export interface HabitStick {
   id: string;
+  userId?: string;
   title: string;
   color: string;
   category: string;
