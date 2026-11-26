@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { DayId, Task, HabitStick } from '../types';
 import {
+  BASE_TODAY,
   CalendarDay,
   HALF_HOUR_SLOTS,
   timeToMinutes,
@@ -9,21 +10,27 @@ import {
   getTaskColor,
   getMonthGrid,
   getTodayDayId,
+  getWeekDays,
+  expandTasksForDays,
 } from '../utils/dateUtils';
 import { EditTaskModal } from './EditTaskModal';
 import { zenAudio } from '../utils/audio';
 
 interface WeekOverviewProps {
   tasks: Task[];
-  onToggleTask: (taskId: string) => void;
+  onToggleTask: (taskId: string, occurrenceDateKey?: string) => void;
   onUpdateTask: (task: Task) => void;
-  onDeleteTask: (taskId: string) => void;
+  onDeleteTask: (taskId: string, occurrenceDateKey?: string) => void;
   onSelectDay: (dayId: DayId, dateKey?: string) => void;
   onOpenAddTask: (defaultDay?: DayId) => void;
   onOpenAiBatch?: () => void;
   onOpenUploadSchedule?: () => void;
   onRemoveAllBatchActivities?: () => void;
   weekDays: CalendarDay[];
+  weekOffset?: number;
+  onPrevWeek?: () => void;
+  onNextWeek?: () => void;
+  onResetToday?: () => void;
   anchorIntention: string;
   onUpdateAnchorIntention: (val: string) => void;
   habitSticks?: HabitStick[];
@@ -42,6 +49,10 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   onOpenUploadSchedule,
   onRemoveAllBatchActivities,
   weekDays,
+  weekOffset = 0,
+  onPrevWeek,
+  onNextWeek,
+  onResetToday,
   anchorIntention,
   onUpdateAnchorIntention,
   habitSticks = [],
@@ -52,6 +63,81 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   const [isEditingIntention, setIsEditingIntention] = useState(false);
   const [tempIntention, setTempIntention] = useState(anchorIntention);
   const [showBatchAiDropdown, setShowBatchAiDropdown] = useState(false);
+
+  // Mobile responsive week calendar controls (Task 4: default 4 days on screens < 768px)
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [mobileDaysCount, setMobileDaysCount] = useState<3 | 4 | 5 | 7>(4);
+  const [mobileStartIdx, setMobileStartIdx] = useState<number>(() => {
+    const idx = weekDays.findIndex((d) => d.isToday);
+    if (idx === -1) return 0;
+    return Math.min(idx, 3); // ensure 4 days fit within Mon..Sun initially with Today visible
+  });
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const handleChange = () => setIsMobile(mq.matches);
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
+
+  // Touch swipe tracking for mobile day-set navigation
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Compute displayed columns based on viewport & toggle (3, 4, 5, or 7 days)
+  const displayedDays = useMemo(() => {
+    if (!isMobile || mobileDaysCount === 7) {
+      return weekDays;
+    }
+    const nextWeekDays = getWeekDays(BASE_TODAY, weekOffset + 1);
+    const combined = [...weekDays, ...nextWeekDays];
+    const safeStart = Math.max(0, Math.min(mobileStartIdx, 6));
+    return combined.slice(safeStart, safeStart + mobileDaysCount);
+  }, [isMobile, mobileDaysCount, mobileStartIdx, weekDays, weekOffset]);
+
+  const handleMobileStepDays = (direction: -1 | 1) => {
+    const step = mobileDaysCount === 7 ? 7 : mobileDaysCount;
+    if (direction === 1) {
+      const nextStart = mobileStartIdx + step;
+      if (nextStart >= 7) {
+        setMobileStartIdx(nextStart - 7);
+        onNextWeek?.();
+      } else {
+        setMobileStartIdx(nextStart);
+      }
+    } else {
+      const prevStart = mobileStartIdx - step;
+      if (prevStart < 0) {
+        setMobileStartIdx(7 + prevStart);
+        onPrevWeek?.();
+      } else {
+        setMobileStartIdx(prevStart);
+      }
+    }
+  };
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (!isMobile) return;
+    const t = e.touches[0];
+    touchStartRef.current = { x: t.clientX, y: t.clientY };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (!isMobile || !touchStartRef.current) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchStartRef.current.x;
+    const dy = t.clientY - touchStartRef.current.y;
+    touchStartRef.current = null;
+    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      if (dx < 0) {
+        handleMobileStepDays(1); // Swipe left -> next set of days
+      } else {
+        handleMobileStepDays(-1); // Swipe right -> previous set of days
+      }
+    }
+  };
 
   // Real-time current time tracker for the horizontal red line
   const [currentTime, setCurrentTime] = useState(() => new Date());
@@ -68,7 +154,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   const totalMinutesToday = currentHours * 60 + currentMinutes;
   const nowTopPx = (totalMinutesToday / 30) * SLOT_HEIGHT;
   const currentTimeFormatted = `${String(currentHours).padStart(2, '0')}:${String(currentMinutes).padStart(2, '0')}`;
-  const todayIndex = weekDays.findIndex((d) => d.isToday);
+  const todayDisplayIndex = displayedDays.findIndex((d) => d.isToday);
 
   useEffect(() => {
     setTempIntention(anchorIntention);
@@ -76,6 +162,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
 
   // Drag and drop state
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [draggedTaskOccKey, setDraggedTaskOccKey] = useState<string | undefined>(undefined);
   const [dragOverTarget, setDragOverTarget] = useState<{ dayId: DayId; slot: string } | null>(null);
 
   // Month navigation state
@@ -85,6 +172,20 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
 
   const displayMonthDate = new Date(activeYear, activeMonthIdx + monthOffset, 1);
   const monthData = getMonthGrid(displayMonthDate.getFullYear(), displayMonthDate.getMonth());
+
+  // Expand recurring tasks dynamically for week overview, displayed columns, and month grid
+  const expandedWeekTasks = useMemo(
+    () => expandTasksForDays(tasks, weekDays),
+    [tasks, weekDays]
+  );
+  const expandedDisplayedTasks = useMemo(
+    () => expandTasksForDays(tasks, displayedDays),
+    [tasks, displayedDays]
+  );
+  const expandedMonthTasks = useMemo(
+    () => expandTasksForDays(tasks, monthData.days),
+    [tasks, monthData.days]
+  );
 
   // Scroll container ref to auto-scroll to morning hours (07:30)
   const scheduleScrollRef = useRef<HTMLDivElement | null>(null);
@@ -96,9 +197,9 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
     }
   }, [viewMode]);
 
-  // Overall stats
-  const totalTasks = tasks.length;
-  const completedTasks = tasks.filter((t) => t.completed).length;
+  // Overall stats for the displayed 7-day week
+  const totalTasks = expandedWeekTasks.length;
+  const completedTasks = expandedWeekTasks.filter((t) => t.completed).length;
   const batchAiTasks = tasks.filter((t) => t.isBatchAi);
 
   // Drag and drop handlers
@@ -108,12 +209,14 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
       return;
     }
     setDraggedTaskId(task.id);
+    setDraggedTaskOccKey(task.occurrenceDateKey || task.dateKey);
     e.dataTransfer.setData('text/plain', task.id);
     e.dataTransfer.effectAllowed = 'move';
   };
 
   const handleDragEnd = () => {
     setDraggedTaskId(null);
+    setDraggedTaskOccKey(undefined);
     setDragOverTarget(null);
   };
 
@@ -128,8 +231,10 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   const handleDropOnSlot = (e: React.DragEvent, day: CalendarDay, slot: string) => {
     e.preventDefault();
     const taskId = e.dataTransfer.getData('text/plain') || draggedTaskId;
+    const occKey = draggedTaskOccKey;
     setDragOverTarget(null);
     setDraggedTaskId(null);
+    setDraggedTaskOccKey(undefined);
 
     if (!taskId) return;
     const taskToMove = tasks.find((t) => t.id === taskId);
@@ -147,6 +252,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
       ...taskToMove,
       dayId: day.dayId,
       dateKey: day.dateKey,
+      occurrenceDateKey: occKey || taskToMove.dateKey,
       time: slot,
       endTime: newEndTime,
     };
@@ -169,10 +275,10 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
     setIsEditModalOpen(true);
   };
 
-  const handleCheckboxClick = (taskId: string, e: React.MouseEvent) => {
+  const handleCheckboxClick = (task: Task, e: React.MouseEvent) => {
     e.stopPropagation();
     zenAudio.playChime();
-    onToggleTask(taskId);
+    onToggleTask(task.id, task.occurrenceDateKey || task.dateKey);
   };
 
   return (
@@ -318,59 +424,132 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
         </div>
       </div>
 
-      {/* VIEW MODE: WEEK (Solid Non-Transparent Left Time Column, 30m intervals 00:00 to 23:30, No right time column, Monday scrolls naturally) */}
+      {/* Mobile Week Navigation + Day-Count Toggle (Task 4: 3, 4, 5, 7 days, default 4) */}
+      {viewMode === 'week' && (
+        <div className="md:hidden flex items-center justify-between gap-2 pb-2.5">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => handleMobileStepDays(-1)}
+              aria-label="Previous days"
+              className="w-8 h-8 rounded-lg bg-[#f0eee9] dark:bg-[#1a1b1e] flex items-center justify-center text-[#1b1c19] dark:text-white border border-black/[0.05] dark:border-white/[0.06]"
+            >
+              <span className="material-symbols-outlined text-[18px]">chevron_left</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onResetToday?.();
+                const idx = weekDays.findIndex((d) => d.isToday);
+                setMobileStartIdx(idx !== -1 ? Math.min(idx, 3) : 0);
+              }}
+              className="px-2.5 h-8 rounded-lg bg-[#f0eee9] dark:bg-[#1a1b1e] text-[11px] font-semibold text-[#1b1c19] dark:text-white border border-black/[0.05] dark:border-white/[0.06]"
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              onClick={() => handleMobileStepDays(1)}
+              aria-label="Next days"
+              className="w-8 h-8 rounded-lg bg-[#f0eee9] dark:bg-[#1a1b1e] flex items-center justify-center text-[#1b1c19] dark:text-white border border-black/[0.05] dark:border-white/[0.06]"
+            >
+              <span className="material-symbols-outlined text-[18px]">chevron_right</span>
+            </button>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Visible days count"
+            className="flex items-center p-0.5 bg-[#eae8e3] dark:bg-[#25262c] rounded-lg border border-black/[0.04] dark:border-white/[0.05]"
+          >
+            {([3, 4, 5, 7] as const).map((cnt) => (
+              <button
+                key={cnt}
+                type="button"
+                onClick={() => {
+                  setMobileDaysCount(cnt);
+                  if (cnt === 7) {
+                    setMobileStartIdx(0);
+                  } else if (mobileStartIdx > 7 - cnt) {
+                    setMobileStartIdx(Math.max(0, 7 - cnt));
+                  }
+                }}
+                className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold transition-all ${
+                  mobileDaysCount === cnt
+                    ? 'bg-white dark:bg-[#18191d] text-[#2e4faa] dark:text-[#7d9eff] shadow-2xs'
+                    : 'text-[#444748] dark:text-[#a1a1aa]'
+                }`}
+              >
+                {cnt}d
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* VIEW MODE: WEEK (Responsive CSS Grid, equal flexible columns repeat(N, minmax(0, 1fr)), zero fixed day widths) */}
       {viewMode === 'week' && (
         <div
           ref={scheduleScrollRef}
-          className="w-full max-h-[680px] overflow-auto scrollbar-none rounded-2xl border border-black/[0.08] dark:border-white/[0.1] shadow-[0_4px_24px_-2px_rgba(26,26,26,0.04)] bg-white dark:bg-[#18191d] flex flex-col relative"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          className="w-full max-h-[680px] overflow-y-auto overflow-x-hidden scrollbar-none rounded-2xl border border-black/[0.08] dark:border-white/[0.1] shadow-[0_4px_24px_-2px_rgba(26,26,26,0.04)] bg-white dark:bg-[#18191d] flex flex-col relative"
         >
-          {/* Top Bar of the Box: Days Header (Time | Monday | Tuesday | ... | Sunday) */}
-          <div className="grid grid-cols-[76px_repeat(7,minmax(150px,1fr))] min-w-[1126px] border-b border-black/[0.08] dark:border-white/[0.1] bg-[#fbf9f4] dark:bg-[#141518] sticky top-0 z-40">
-            {/* Left Column: Time Header (sticky left-0) */}
-            <div className="sticky left-0 z-50 p-3 flex items-center justify-center font-headline font-semibold text-xs text-[#444748] dark:text-[#a1a1aa] uppercase tracking-wider border-r border-black/[0.08] dark:border-white/[0.1] bg-[#f5f3ee] dark:bg-[#1b1c20]">
+          {/* Top Bar of the Box: Days Header */}
+          <div
+            className="grid w-full border-b border-black/[0.08] dark:border-white/[0.1] bg-[#fbf9f4] dark:bg-[#141518] sticky top-0 z-40"
+            style={{
+              gridTemplateColumns: isMobile
+                ? `42px repeat(${displayedDays.length}, minmax(0, 1fr))`
+                : '76px repeat(7, minmax(0, 1fr))',
+            }}
+          >
+            {/* Left Column: Time Header */}
+            <div className="p-1.5 md:p-3 flex items-center justify-center font-headline font-semibold text-[9px] md:text-xs text-[#444748] dark:text-[#a1a1aa] uppercase tracking-wider border-r border-black/[0.08] dark:border-white/[0.1] bg-[#f5f3ee] dark:bg-[#1b1c20]">
               Time
             </div>
 
-            {/* 7 Days of the Week: Monday is NOT sticky, scrolls naturally */}
-            {weekDays.map((day, idx) => {
-              const dayTasks = tasks.filter(
+            {/* Displayed Day Headers */}
+            {displayedDays.map((day) => {
+              const dayTasks = expandedDisplayedTasks.filter(
                 (t) => t.dateKey === day.dateKey || (!t.dateKey && t.dayId === day.dayId)
               );
               const doneCount = dayTasks.filter((t) => t.completed).length;
 
               return (
                 <div
-                  key={day.dayId}
+                  key={day.dateKey}
                   onClick={() => onSelectDay(day.dayId, day.dateKey)}
-                  className={`relative p-3 flex flex-col justify-between gap-1 cursor-pointer hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors border-r border-black/[0.08] dark:border-white/[0.1] z-30 bg-[#fbf9f4] dark:bg-[#141518] ${
+                  className={`relative p-1.5 md:p-3 flex flex-col justify-between gap-0.5 md:gap-1 min-w-0 cursor-pointer hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors border-r border-black/[0.08] dark:border-white/[0.1] last:border-r-0 z-30 bg-[#fbf9f4] dark:bg-[#141518] ${
                     day.isToday ? 'bg-[#006b5e]/[0.05] dark:bg-[#8df1de]/[0.05]' : ''
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-serif font-normal text-xs sm:text-sm text-[#1b1c19] dark:text-[#f2f0ea] truncate">
-                      <span className="hidden xl:inline">{day.dayName}</span>
-                      <span className="xl:hidden">{day.shortName}</span>, {day.monthName} {day.dayNumber}
+                  <div className="flex items-center justify-between gap-0.5 md:gap-1 min-w-0">
+                    <span className="font-serif font-normal text-[11px] md:text-sm text-[#1b1c19] dark:text-[#f2f0ea] truncate">
+                      <span className="hidden xl:inline">{day.dayName}, {day.monthName} {day.dayNumber}</span>
+                      <span className="hidden md:inline xl:hidden">{day.shortName}, {day.monthName} {day.dayNumber}</span>
+                      <span className="md:hidden">{day.shortName} {day.dayNumber}</span>
                     </span>
 
-                    <span className="text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa] shrink-0">
+                    <span className="hidden sm:inline text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa] shrink-0">
                       {doneCount}/{dayTasks.length}
                     </span>
                   </div>
 
                   {/* Today Badge */}
                   {day.isToday ? (
-                    <div className="flex items-center gap-1.5 pt-0.5">
-                      <span className="relative flex h-2 w-2">
+                    <div className="flex items-center gap-1 pt-0.5 min-w-0">
+                      <span className="relative flex h-1.5 w-1.5 md:h-2 md:w-2 shrink-0">
                         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#006b5e] opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2 w-2 bg-[#006b5e]"></span>
+                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 md:h-2 md:w-2 bg-[#006b5e]"></span>
                       </span>
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#006b5e] dark:text-[#8df1de]">
+                      <span className="text-[9px] md:text-[10px] font-bold uppercase tracking-wider text-[#006b5e] dark:text-[#8df1de] truncate">
                         Today
                       </span>
                     </div>
                   ) : (
-                    <span className="text-[10px] text-[#444748]/70 dark:text-[#a1a1aa]/70 font-mono">
-                      {day.shortName}
+                    <span className="text-[9px] md:text-[10px] text-[#444748]/70 dark:text-[#a1a1aa]/70 font-mono truncate">
+                      {isMobile ? `${doneCount}/${dayTasks.length}` : day.shortName}
                     </span>
                   )}
                 </div>
@@ -380,21 +559,26 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
 
           {/* Schedule Grid: 00:00 to 23:30 (48 slots) */}
           <div
-            className="grid grid-cols-[76px_repeat(7,minmax(150px,1fr))] min-w-[1126px] relative"
-            style={{ height: `${HALF_HOUR_SLOTS.length * SLOT_HEIGHT}px` }}
+            className="grid w-full relative"
+            style={{
+              height: `${HALF_HOUR_SLOTS.length * SLOT_HEIGHT}px`,
+              gridTemplateColumns: isMobile
+                ? `42px repeat(${displayedDays.length}, minmax(0, 1fr))`
+                : '76px repeat(7, minmax(0, 1fr))',
+            }}
           >
-            {/* Left Side: Time Column - 100% Solid Non-Transparent throughout all slots and spans full height */}
+            {/* Left Side: Narrow Time Column on Mobile, Standard 76px on Desktop */}
             <div
               style={{ height: `${HALF_HOUR_SLOTS.length * SLOT_HEIGHT}px` }}
-              className="sticky left-0 z-30 h-full border-r border-black/[0.12] dark:border-white/[0.14] bg-[#fbf9f4] dark:bg-[#141518] select-none shadow-[2px_0_8px_-2px_rgba(0,0,0,0.08)]"
+              className="relative z-30 h-full border-r border-black/[0.12] dark:border-white/[0.14] bg-[#fbf9f4] dark:bg-[#141518] select-none shadow-[2px_0_8px_-2px_rgba(0,0,0,0.08)]"
             >
-              {/* Real-time Current Time Badge pinned to left time column at exact hour and minute */}
+              {/* Real-time Current Time Badge pinned to left time column */}
               <div
                 style={{ top: `${nowTopPx}px` }}
-                className="absolute left-0 right-0 -translate-y-1/2 z-40 flex items-center justify-end pr-1.5 pointer-events-none"
+                className="absolute left-0 right-0 -translate-y-1/2 z-40 flex items-center justify-end pr-0.5 md:pr-1.5 pointer-events-none"
               >
-                <span className="font-mono font-bold text-[10px] text-white bg-red-600 rounded px-1.5 py-0.5 shadow-md flex items-center gap-0.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse"></span>
+                <span className="font-mono font-bold text-[8px] md:text-[10px] text-white bg-red-600 rounded px-1 md:px-1.5 py-0.5 shadow-md flex items-center gap-0.5">
+                  <span className="hidden md:inline-block w-1.5 h-1.5 rounded-full bg-white animate-pulse"></span>
                   {currentTimeFormatted}
                 </span>
               </div>
@@ -408,27 +592,27 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                       top: `${index * SLOT_HEIGHT}px`,
                       height: `${SLOT_HEIGHT}px`,
                     }}
-                    className={`absolute left-0 right-0 flex items-center justify-end pr-2.5 font-mono bg-[#fbf9f4] dark:bg-[#141518] ${
+                    className={`absolute left-0 right-0 flex items-center justify-end pr-1 md:pr-2.5 font-mono bg-[#fbf9f4] dark:bg-[#141518] ${
                       isHour
-                        ? 'border-b border-black/[0.14] dark:border-white/[0.16] text-xs font-semibold text-[#1b1c19] dark:text-[#f2f0ea]'
-                        : 'border-b border-dashed border-black/[0.06] dark:border-white/[0.08] text-[10px] text-[#747878] dark:text-[#a1a1aa]'
+                        ? 'border-b border-black/[0.14] dark:border-white/[0.16] text-[9px] md:text-xs font-semibold text-[#1b1c19] dark:text-[#f2f0ea]'
+                        : 'border-b border-dashed border-black/[0.06] dark:border-white/[0.08] text-[8px] md:text-[10px] text-[#747878] dark:text-[#a1a1aa]'
                     }`}
                   >
-                    <span>{slot}</span>
+                    <span className={isHour ? '' : 'hidden md:inline'}>{slot}</span>
                   </div>
                 );
               })}
             </div>
 
-            {/* Real-time Current Time Red Horizontal Line spanning across all 7 columns at exact time */}
+            {/* Real-time Current Time Red Horizontal Line spanning across displayed columns */}
             <div
               style={{ top: `${nowTopPx}px` }}
-              className="absolute left-[76px] right-0 h-[2px] bg-red-500 z-35 pointer-events-none shadow-[0_0_8px_rgba(239,68,68,0.85)]"
+              className="absolute left-[42px] md:left-[76px] right-0 h-[2px] bg-red-500 z-35 pointer-events-none shadow-[0_0_8px_rgba(239,68,68,0.85)]"
             >
-              {todayIndex >= 0 && (
+              {todayDisplayIndex >= 0 && (
                 <div
                   style={{
-                    left: `calc(${((todayIndex + 0.5) / 7) * 100}%)`,
+                    left: `calc(${((todayDisplayIndex + 0.5) / displayedDays.length) * 100}%)`,
                   }}
                   className="absolute -top-[5px] -translate-x-1/2 flex items-center justify-center pointer-events-none"
                 >
@@ -440,17 +624,17 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
               )}
             </div>
 
-            {/* 7 Day Columns with Continuous Full-Height Dividing Lines Every Hour & Flush Activity Blocks */}
-            {weekDays.map((day) => {
-              const dayTasks = tasks.filter(
+            {/* Day Columns with Continuous Full-Height Dividing Lines Every Hour & Flush Activity Blocks */}
+            {displayedDays.map((day) => {
+              const dayTasks = expandedDisplayedTasks.filter(
                 (t) => t.dateKey === day.dateKey || (!t.dateKey && t.dayId === day.dayId)
               );
 
               return (
                 <div
-                  key={day.dayId}
+                  key={day.dateKey}
                   style={{ height: `${HALF_HOUR_SLOTS.length * SLOT_HEIGHT}px` }}
-                  className={`relative h-full border-r border-black/[0.12] dark:border-white/[0.14] bg-white dark:bg-[#18191d] ${
+                  className={`relative h-full min-w-0 border-r border-black/[0.12] dark:border-white/[0.14] last:border-r-0 bg-white dark:bg-[#18191d] ${
                     day.isToday ? 'bg-[#006b5e]/[0.02]' : ''
                   }`}
                 >
@@ -488,45 +672,64 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                     );
                   })}
 
-                  {/* Positioned Activity Blocks Touching Column Sides, Tops, and Bottoms (Supports <30m) */}
-                  {dayTasks.map((task) => {
+                  {/* Positioned Activity Blocks: Centered Title + Ellipsis on Narrow/Mobile + Tap Opens Details */}
+                  {dayTasks.map((task, tIdx) => {
                     const startMin = timeToMinutes(task.time || '09:00');
                     const durMin = durationToMinutes(task.duration, task.time, task.endTime);
                     const topPx = (startMin / 30) * SLOT_HEIGHT;
-                    const heightPx = Math.max(16, (durMin / 30) * SLOT_HEIGHT);
+                    const heightPx = Math.max(20, (durMin / 30) * SLOT_HEIGHT);
                     const taskColor = getTaskColor(task.title, task.color);
                     const isDraggingCurrent = draggedTaskId === task.id;
 
                     return (
                       <div
-                        key={task.id}
+                        key={`${task.id}-${day.dateKey}-${tIdx}`}
                         draggable={!task.locked}
                         onDragStart={(e) => handleDragStart(e, task)}
                         onDragEnd={handleDragEnd}
-                        onClick={() => onSelectDay(day.dayId, day.dateKey)}
+                        onClick={(e) => handleOpenEdit(e, task)}
                         style={{
                           top: `${topPx}px`,
                           height: `${heightPx}px`,
                         }}
-                        className={`absolute left-0 right-0 w-full group/task cursor-pointer transition-shadow z-10 px-2 py-1.5 flex flex-col justify-between overflow-hidden border-b border-black/[0.12] dark:border-white/[0.15] bg-white dark:bg-[#1e1f24] hover:shadow-lg hover:z-30 select-none ${
+                        className={`absolute left-0 right-0 w-full group/task cursor-pointer transition-shadow z-10 px-1 sm:px-2 py-1 flex flex-col items-center justify-center overflow-hidden border-b border-black/[0.12] dark:border-white/[0.15] bg-white dark:bg-[#1e1f24] hover:shadow-lg hover:z-30 select-none ${
                           draggedTaskId ? (isDraggingCurrent ? 'opacity-40 scale-98' : 'pointer-events-none') : ''
                         } ${
                           task.locked
-                            ? 'cursor-default ring-1 ring-black/10 dark:ring-white/10'
+                            ? 'cursor-pointer ring-1 ring-black/10 dark:ring-white/10'
                             : 'cursor-grab active:cursor-grabbing'
                         } ${task.completed ? 'opacity-70' : ''}`}
                       >
                         {/* Color highlight bar at the TOP of the box (touching both sides) */}
                         <div
-                          className="absolute top-0 left-0 right-0 h-1.5 transition-colors z-10"
+                          className="absolute top-0 left-0 right-0 h-1 md:h-1.5 transition-colors z-10"
                           style={{ backgroundColor: taskColor }}
                         />
 
+                        {/* Top-Left Checkbox */}
+                        <button
+                          type="button"
+                          onClick={(e) => handleCheckboxClick(task, e)}
+                          aria-label={`Toggle ${task.title}`}
+                          className={`absolute top-1.5 left-1 sm:left-1.5 w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full flex items-center justify-center shrink-0 transition-all z-20 ${
+                            task.completed
+                              ? 'text-white'
+                              : 'border-[1.5px] border-[#747878] bg-white/80 dark:bg-[#1e1f24]/80 group-hover/task:border-current'
+                          }`}
+                          style={task.completed ? { backgroundColor: taskColor } : {}}
+                        >
+                          {task.completed && (
+                            <span className="material-symbols-outlined text-[8px] sm:text-[10px] font-bold">
+                              check
+                            </span>
+                          )}
+                        </button>
+
                         {/* Top-Right Corner Static Indicator Badges (Batch AI & Locked) - slightly smaller */}
-                        <div className="absolute top-1 right-1.5 flex items-center gap-0.5 pointer-events-none group-hover/task:opacity-0 transition-opacity z-10">
+                        <div className="absolute top-1.5 right-1 sm:right-1.5 flex items-center gap-0.5 pointer-events-none group-hover/task:opacity-0 transition-opacity z-10">
                           {task.isBatchAi && (
                             <span
-                              className="material-symbols-outlined text-[10px] text-[#2e4faa] dark:text-[#7d9eff] drop-shadow-2xs"
+                              className="material-symbols-outlined text-[9px] sm:text-[10px] text-[#2e4faa] dark:text-[#7d9eff] drop-shadow-2xs"
                               title="Scheduled by Batch AI"
                             >
                               auto_awesome
@@ -534,7 +737,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                           )}
                           {task.locked && (
                             <span
-                              className="material-symbols-outlined text-[10px] text-[#2e4faa] dark:text-[#7d9eff] opacity-85"
+                              className="material-symbols-outlined text-[9px] sm:text-[10px] text-[#2e4faa] dark:text-[#7d9eff] opacity-85"
                               title="Locked in place"
                             >
                               lock
@@ -542,107 +745,75 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                           )}
                         </div>
 
-                        {/* Activity Content: Title always stays cleanly inside the determined box */}
-                        <div className="flex items-start justify-between gap-1 pt-1 min-w-0 pr-6">
-                          <div className="flex items-center gap-1.5 min-w-0 w-full overflow-hidden">
-                            {/* Checkbox */}
-                            <button
-                              type="button"
-                              onClick={(e) => handleCheckboxClick(task.id, e)}
-                              className={`w-3.5 h-3.5 rounded-full flex items-center justify-center shrink-0 transition-all ${
-                                task.completed
-                                  ? 'text-white'
-                                  : 'border-[1.5px] border-[#747878] group-hover/task:border-current'
-                              }`}
-                              style={task.completed ? { backgroundColor: taskColor } : {}}
-                            >
-                              {task.completed && (
-                                <span className="material-symbols-outlined text-[10px] font-bold">
-                                  check
-                                </span>
-                              )}
-                            </button>
-
-                            <span
-                              title={task.title}
-                              className={`text-[11px] sm:text-xs font-semibold truncate leading-tight block max-w-full ${
-                                task.completed
-                                  ? 'line-through text-[#444748] dark:text-[#71717a]'
-                                  : 'text-[#1b1c19] dark:text-white'
-                              }`}
-                            >
-                              {task.title}
+                        {/* Hover Action Icons (Desktop/Hover) */}
+                        <div className="opacity-0 group-hover/task:opacity-100 hidden sm:flex items-center gap-0.5 shrink-0 transition-opacity bg-white/95 dark:bg-[#1e1f24]/95 p-0.5 rounded-md shadow-sm border border-black/[0.06] dark:border-white/[0.08] absolute top-1.5 right-1 z-20">
+                          <button
+                            type="button"
+                            onClick={(e) => handleToggleLock(e, task)}
+                            title={task.locked ? 'Activity Locked (click to unlock)' : 'Activity Unlocked (click to lock in place)'}
+                            className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
+                              task.locked
+                                ? 'text-[#2e4faa] dark:text-[#7d9eff] hover:bg-black/[0.06]'
+                                : 'text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white hover:bg-black/[0.06]'
+                            }`}
+                          >
+                            <span className="material-symbols-outlined text-[15px]">
+                              {task.locked ? 'lock' : 'lock_open'}
                             </span>
-                          </div>
+                          </button>
 
-                          {/* Hover Action Icons:
-                              1. Lock icon (shows closed lock if locked, open lock if unlocked)
-                              2. Quick trash icon (for instant batch AI activity removal)
-                              3. Three dots icon (opens Edit / Remove activity modal) */}
-                          <div className="opacity-0 group-hover/task:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity bg-white/95 dark:bg-[#1e1f24]/95 p-0.5 rounded-md shadow-sm border border-black/[0.06] dark:border-white/[0.08] absolute top-1 right-1 z-20">
-                            {/* Lock Toggle Icon */}
+                          {task.isBatchAi && (
                             <button
                               type="button"
-                              onClick={(e) => handleToggleLock(e, task)}
-                              title={task.locked ? 'Activity Locked (click to unlock)' : 'Activity Unlocked (click to lock in place)'}
-                              className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
-                                task.locked
-                                  ? 'text-[#2e4faa] dark:text-[#7d9eff] hover:bg-black/[0.06]'
-                                  : 'text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white hover:bg-black/[0.06]'
-                              }`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteTask(task.id, task.occurrenceDateKey || day.dateKey);
+                                zenAudio.playChime();
+                              }}
+                              title="Remove Batch AI activity"
+                              className="w-5 h-5 rounded flex items-center justify-center text-red-500 hover:text-red-700 hover:bg-red-500/10 transition-colors"
                             >
-                              <span className="material-symbols-outlined text-[15px]">
-                                {task.locked ? 'lock' : 'lock_open'}
-                              </span>
+                              <span className="material-symbols-outlined text-[14px]">delete</span>
                             </button>
+                          )}
 
-                            {/* Quick trash icon for batch AI activity */}
-                            {task.isBatchAi && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onDeleteTask(task.id);
-                                  zenAudio.playChime();
-                                }}
-                                title="Remove Batch AI activity"
-                                className="w-5 h-5 rounded flex items-center justify-center text-red-500 hover:text-red-700 hover:bg-red-500/10 transition-colors"
-                              >
-                                <span className="material-symbols-outlined text-[14px]">delete</span>
-                              </button>
-                            )}
-
-                            {/* Three dots (Edit / Remove) */}
-                            <button
-                              type="button"
-                              onClick={(e) => handleOpenEdit(e, task)}
-                              title="Edit or Remove activity"
-                              className="w-5 h-5 rounded flex items-center justify-center text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white hover:bg-black/[0.06] transition-colors"
-                            >
-                              <span className="material-symbols-outlined text-[16px]">
-                                more_horiz
-                              </span>
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => handleOpenEdit(e, task)}
+                            title="Edit or Remove activity"
+                            className="w-5 h-5 rounded flex items-center justify-center text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white hover:bg-black/[0.06] transition-colors"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">
+                              more_horiz
+                            </span>
+                          </button>
                         </div>
 
-                        {/* Activity Footer: Time Range & Details (only for slots tall enough to prevent overflow) */}
-                        {heightPx >= 36 ? (
-                          <div className="flex items-center justify-between text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa] pt-0.5 overflow-hidden">
-                            <span className="truncate">
-                              {task.time} – {task.endTime || minutesToTime(startMin + durMin)}
+                        {/* Centered Activity Name & Optional Time Footer */}
+                        <div className="flex-1 w-full min-w-0 flex flex-col items-center justify-center text-center px-3 sm:px-4 pt-1 overflow-hidden">
+                          <span
+                            title={task.title}
+                            className={`font-semibold leading-tight max-w-full ${
+                              isMobile
+                                ? 'text-[10px] truncate block w-full'
+                                : heightPx < 36
+                                ? 'text-[11px] truncate block w-full'
+                                : 'text-xs break-words text-center'
+                            } ${
+                              task.completed
+                                ? 'line-through text-[#444748] dark:text-[#71717a]'
+                                : 'text-[#1b1c19] dark:text-white'
+                            }`}
+                          >
+                            {task.title}
+                          </span>
+
+                          {heightPx >= 46 && (
+                            <span className="text-[9px] sm:text-[10px] font-mono text-[#444748] dark:text-[#a1a1aa] truncate max-w-full mt-0.5">
+                              {task.time}–{task.endTime || minutesToTime(startMin + durMin)}
                             </span>
-                            {task.category && (
-                              <span className="px-1 py-0.2 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[9px] font-semibold uppercase tracking-wider shrink-0 ml-1">
-                                {task.category}
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="text-[9px] font-mono text-[#444748] dark:text-[#a1a1aa] truncate opacity-80">
-                            {task.time}
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -663,7 +834,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                 {monthData.monthName} {monthData.year}
               </span>
               <span className="text-xs text-[#444748] dark:text-[#a1a1aa] font-medium">
-                {tasks.length} activities scheduled this period
+                {expandedMonthTasks.length} activities scheduled this period
               </span>
             </div>
 
@@ -706,14 +877,14 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
           {/* Month Days 7-Col Grid */}
           <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
             {monthData.days.map((mDay) => {
-              const dayTasks = tasks.filter((t) => t.dateKey === mDay.dateKey);
+              const dayTasks = expandedMonthTasks.filter((t) => t.dateKey === mDay.dateKey);
               const doneCount = dayTasks.filter((t) => t.completed).length;
 
               return (
                 <div
                   key={mDay.dateKey}
                   onClick={() => onSelectDay(mDay.dayId, mDay.dateKey)}
-                  className={`min-h-[96px] sm:min-h-[114px] p-2 rounded-xl border flex flex-col justify-between transition-all cursor-pointer relative group ${
+                  className={`min-w-0 overflow-hidden min-h-[84px] sm:min-h-[114px] p-1 sm:p-2 rounded-xl border flex flex-col justify-between transition-all cursor-pointer relative group ${
                     mDay.isToday
                       ? 'bg-[#006b5e]/10 dark:bg-[#8df1de]/15 border-[#006b5e]/40 shadow-xs'
                       : mDay.isCurrentMonth
@@ -1020,6 +1191,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
         }}
         onSaveTask={onUpdateTask}
         onDeleteTask={onDeleteTask}
+        onToggleTask={onToggleTask}
         weekDays={weekDays}
       />
     </div>

@@ -2,7 +2,7 @@
   "entities": {
     "Activity": {
       "title": "Activity",
-      "description": "A scheduled weekly activity, calendar block, or pacing session",
+      "description": "A scheduled weekly activity, calendar block, or recurring rule",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -16,17 +16,18 @@
         "category": { "type": "string", "maxLength": 50 },
         "completed": { "type": "boolean" },
         "completedDates": { "type": "array" },
+        "excludedDates": { "type": "array" },
+        "recurrenceEndDate": { "type": "string", "maxLength": 30 },
         "status": { "type": "string", "enum": ["todo", "active", "completed"] },
         "color": { "type": "string", "maxLength": 30 },
         "locked": { "type": "boolean" },
         "repeat": { "type": "string", "enum": ["once", "weekly", "monthly", "yearly"] },
         "notes": { "type": "string", "maxLength": 1000 },
+        "quietReminder": { "type": "boolean" },
         "isBatchAi": { "type": "boolean" },
-        "isUploadedSchedule": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "isUploadedSchedule": { "type": "boolean" }
       },
-      "required": ["id", "title", "dayId", "time"]
+      "required": ["id", "userId", "title", "dayId", "time"]
     },
     "Habit": {
       "title": "Habit",
@@ -38,17 +39,15 @@
         "title": { "type": "string", "maxLength": 100 },
         "category": { "type": "string", "maxLength": 50 },
         "color": { "type": "string", "maxLength": 30 },
-        "completedDays": { "type": "object" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "completedDays": { "type": "object" }
       },
-      "required": ["id", "title", "category"]
+      "required": ["id", "userId", "title", "category"]
     }
   },
   "firestore": {
     "/activities/{activityId}": {
       "schema": "Activity",
-      "description": "Collection of all user activities and recurring timetable sessions"
+      "description": "Collection of all user activities and recurring timetable rules"
     },
     "/habits/{habitId}": {
       "schema": "Habit",

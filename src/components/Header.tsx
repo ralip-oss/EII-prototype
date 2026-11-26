@@ -1,6 +1,13 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { HOTLINKED_ASSETS } from '../data/initialData';
 
+interface HeaderUser {
+  uid: string;
+  displayName: string | null;
+  email: string | null;
+  photoURL: string | null;
+}
+
 interface HeaderProps {
   currentView: 'week-overview' | 'day-detail' | 'weekly-review' | 'habits';
   onNavigate: (view: 'week-overview' | 'day-detail' | 'weekly-review' | 'habits') => void;
@@ -15,6 +22,9 @@ interface HeaderProps {
   onPrevWeek: () => void;
   onNextWeek: () => void;
   onResetToday: () => void;
+  user?: HeaderUser | null;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -31,6 +41,9 @@ export const Header: React.FC<HeaderProps> = ({
   onPrevWeek,
   onNextWeek,
   onResetToday,
+  user,
+  onSignIn,
+  onSignOut,
 }) => {
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [logoError, setLogoError] = useState(false);
@@ -208,26 +221,62 @@ export const Header: React.FC<HeaderProps> = ({
             </span>
           </button>
 
-          {/* Profile Avatar icon with dropdown menu (Make Account & Settings) */}
+          {/* Profile Avatar icon with dropdown menu (Google Sign In / Account & Settings) */}
           <div className="relative" ref={accountMenuRef}>
             <button
               type="button"
               onClick={() => setIsAccountMenuOpen((prev) => !prev)}
-              className="w-8 h-8 rounded-full bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] flex items-center justify-center text-xs font-semibold select-none shadow-xs hover:ring-2 hover:ring-[#2e4faa]/40 transition-all cursor-pointer"
-              title="Account & Settings"
+              className="w-8 h-8 rounded-full bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] flex items-center justify-center text-xs font-semibold select-none shadow-xs hover:ring-2 hover:ring-[#2e4faa]/40 transition-all cursor-pointer overflow-hidden"
+              title={user ? `Signed in as ${user.displayName || user.email}` : 'Account & Settings'}
             >
-              <span className="material-symbols-outlined text-[18px]">person</span>
+              {user?.photoURL ? (
+                <img src={user.photoURL} alt={user.displayName || 'Account'} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+              ) : user?.displayName ? (
+                <span>{user.displayName[0].toUpperCase()}</span>
+              ) : (
+                <span className="material-symbols-outlined text-[18px]">person</span>
+              )}
             </button>
 
             {isAccountMenuOpen && (
-              <div className="absolute right-0 mt-2 w-48 bg-white dark:bg-[#1a1b1e] rounded-xl shadow-[0_12px_32px_rgba(0,0,0,0.15)] border border-black/[0.08] dark:border-white/[0.1] py-1.5 z-50 animate-fadeIn">
-                <div className="px-3.5 py-2 flex items-center justify-between text-xs text-[#747878] dark:text-[#71717a] opacity-70 select-none">
-                  <div className="flex items-center gap-2">
-                    <span className="material-symbols-outlined text-[16px]">person_add</span>
-                    <span>Make Account</span>
-                  </div>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.05]">Soon</span>
-                </div>
+              <div className="absolute right-0 mt-2 w-56 bg-white dark:bg-[#1a1b1e] rounded-xl shadow-[0_12px_32px_rgba(0,0,0,0.15)] border border-black/[0.08] dark:border-white/[0.1] py-1.5 z-50 animate-fadeIn">
+                {user ? (
+                  <>
+                    <div className="px-3.5 py-2 flex flex-col gap-0.5">
+                      <span className="text-xs font-semibold text-[#1b1c19] dark:text-white truncate">
+                        {user.displayName || 'Synced Account'}
+                      </span>
+                      {user.email && (
+                        <span className="text-[10px] text-[#747878] dark:text-[#a1a1aa] truncate">
+                          {user.email}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAccountMenuOpen(false);
+                        onSignOut?.();
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10 flex items-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">logout</span>
+                      <span>Sign Out</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAccountMenuOpen(false);
+                      onSignIn?.();
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-xs font-semibold text-[#2e4faa] dark:text-[#7d9eff] hover:bg-[#2e4faa]/10 flex items-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">login</span>
+                    <span>Sign in with Google</span>
+                  </button>
+                )}
                 <div className="h-px bg-black/[0.05] dark:bg-white/[0.06] my-1"></div>
                 <button
                   type="button"

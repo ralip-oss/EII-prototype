@@ -176,7 +176,8 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
         color: getTaskColor(item.title),
         completed: false,
         status: 'todo',
-        isBatchAi: true,
+        isBatchAi: false,
+        isUploadedSchedule: true,
       };
     });
 

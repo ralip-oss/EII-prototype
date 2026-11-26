@@ -5,7 +5,7 @@ import {
   INITIAL_MICRO_VICTORIES,
   HOTLINKED_ASSETS,
 } from '../data/initialData';
-import { CalendarDay, formatWeekRange, durationToMinutes } from '../utils/dateUtils';
+import { CalendarDay, formatWeekRange, durationToMinutes, expandTasksForDays } from '../utils/dateUtils';
 import { zenAudio } from '../utils/audio';
 
 interface WeeklyReviewProps {
@@ -20,8 +20,12 @@ export const WeeklyReview: React.FC<WeeklyReviewProps> = ({
   weekDays,
   habitSticks = [],
 }) => {
-  // Pending uncompleted activities from the active tasks list
-  const pendingTasks = useMemo(() => tasks.filter((t) => !t.completed), [tasks]);
+  const expandedWeekTasks = useMemo(() => expandTasksForDays(tasks, weekDays), [tasks, weekDays]);
+  // Pending uncompleted activities from the active week's expanded tasks list
+  const pendingTasks = useMemo(
+    () => expandedWeekTasks.filter((t) => !t.completed),
+    [expandedWeekTasks]
+  );
   const [rolloverTasks, setRolloverTasks] = useState<Task[]>([]);
   const [reflection, setReflection] = useState<ReflectionEntry>(INITIAL_REFLECTION);
   const [isEditingReflection, setIsEditingReflection] = useState(false);
@@ -40,9 +44,9 @@ export const WeeklyReview: React.FC<WeeklyReviewProps> = ({
 
   const rangeLabel = formatWeekRange(weekDays);
 
-  // 100% Dynamic Metrics calculated from actual tasks
-  const totalTasks = tasks.length;
-  const completedTasks = tasks.filter((t) => t.completed).length;
+  // 100% Dynamic Metrics calculated from actual expanded week tasks
+  const totalTasks = expandedWeekTasks.length;
+  const completedTasks = expandedWeekTasks.filter((t) => t.completed).length;
   const completionPercentage = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 
   // Daily velocity for each of the 7 days
@@ -53,7 +57,7 @@ export const WeeklyReview: React.FC<WeeklyReviewProps> = ({
     let bMins = 0;
 
     weekDays.forEach((d) => {
-      const dayTasks = tasks.filter(
+      const dayTasks = expandedWeekTasks.filter(
         (t) => t.dateKey === d.dateKey || (!t.dateKey && t.dayId === d.dayId)
       );
       const done = dayTasks.filter((t) => t.completed).length;
@@ -66,7 +70,7 @@ export const WeeklyReview: React.FC<WeeklyReviewProps> = ({
     });
 
     if (bCount > 0) {
-      const bDayTasks = tasks.filter(
+      const bDayTasks = expandedWeekTasks.filter(
         (t) => t.dateKey === bDay.dateKey || (!t.dateKey && t.dayId === bDay.dayId)
       );
       bMins = bDayTasks.reduce(
@@ -81,7 +85,7 @@ export const WeeklyReview: React.FC<WeeklyReviewProps> = ({
       busiestDayCount: bCount,
       busiestDayHours: (bMins / 60).toFixed(1),
     };
-  }, [tasks, weekDays]);
+  }, [expandedWeekTasks, weekDays]);
 
   // Habit consistency calculation
   const habitConsistency = useMemo(() => {

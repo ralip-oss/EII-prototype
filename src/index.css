@@ -22,8 +22,11 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     font-family: var(--font-body);
+    overflow-x: hidden;
+    max-width: 100%;
   }
 
   /* Space Grotesk for headings */

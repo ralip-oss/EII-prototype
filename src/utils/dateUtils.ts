@@ -353,9 +353,190 @@ export function getTaskColor(title?: string, customColor?: string): string {
 }
 
 /**
+ * Parse a YYYY-MM-DD dateKey into a local Date (00:00:00)
+ */
+export function parseDateKey(dateKey: string): Date {
+  const [y, m, d] = dateKey.split('-').map((v) => parseInt(v, 10));
+  return new Date(y || 2026, (m || 1) - 1, d || 1, 0, 0, 0, 0);
+}
+
+/**
+ * Format a local Date into YYYY-MM-DD
+ */
+export function formatDateKey(date: Date): string {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Add signed days to a YYYY-MM-DD string safely
+ */
+export function addDaysToDateKey(dateKey: string, deltaDays: number): string {
+  const d = parseDateKey(dateKey);
+  d.setDate(d.getDate() + deltaDays);
+  return formatDateKey(d);
+}
+
+/**
+ * Get the DayId ('mon'..'sun') for any YYYY-MM-DD dateKey
+ */
+export function getDayIdFromDateKey(dateKey: string): DayId {
+  const d = parseDateKey(dateKey);
+  const idx = d.getDay() === 0 ? 6 : d.getDay() - 1;
+  return DAY_IDS[idx];
+}
+
+/**
+ * Compute full CalendarDay info from a YYYY-MM-DD dateKey
+ */
+export function buildCalendarDayFromDateKey(dateKey: string): CalendarDay {
+  const realToday = getRealToday();
+  const curDate = parseDateKey(dateKey);
+  const idx = curDate.getDay() === 0 ? 6 : curDate.getDay() - 1;
+  const dayId = DAY_IDS[idx];
+  return {
+    date: curDate,
+    dateKey,
+    dayId,
+    dayName: FULL_DAY_NAMES[idx],
+    shortName: SHORT_DAY_NAMES[idx],
+    monthName: MONTH_NAMES[curDate.getMonth()],
+    dayNumber: curDate.getDate(),
+    year: curDate.getFullYear(),
+    fullDateStr: `${FULL_DAY_NAMES[idx]}, ${MONTH_NAMES[curDate.getMonth()]} ${curDate.getDate()}`,
+    isToday:
+      curDate.getFullYear() === realToday.getFullYear() &&
+      curDate.getMonth() === realToday.getMonth() &&
+      curDate.getDate() === realToday.getDate(),
+    color: DAY_COLORS[dayId],
+  };
+}
+
+export interface ParsedRecurrenceSpec {
+  onlyThisWeek: boolean;
+  maxWeeks?: number;
+  weekInterval: number;
+  untilDateKey?: string;
+}
+
+const MONTH_LOOKUP: Record<string, number> = {
+  jan: 0, january: 0,
+  feb: 1, february: 1,
+  mar: 2, march: 2,
+  apr: 3, april: 3,
+  may: 4,
+  jun: 5, june: 5,
+  jul: 6, july: 6,
+  aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9,
+  nov: 10, november: 10,
+  dec: 11, december: 11,
+};
+
+const WORD_NUMBERS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
+  seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+};
+
+/**
+ * Parse natural language recurrence phrases from the user's description/notes:
+ * Supports:
+ * - "only this week" / "this week only" / "just this week"
+ * - "for 4 weeks" / "for four weeks"
+ * - "until December" / "until Dec 15" / "until 2026-12-31"
+ * - "every other week" / "biweekly" / "bi-weekly" / "every 2 weeks"
+ */
+export function parseRecurrenceSpec(notes?: string, anchorDateKey?: string): ParsedRecurrenceSpec {
+  const spec: ParsedRecurrenceSpec = {
+    onlyThisWeek: false,
+    weekInterval: 1,
+  };
+  if (!notes) return spec;
+
+  const lower = notes.toLowerCase();
+
+  // "only this week" / "this week only"
+  if (/\b(only this week|this week only|just this week)\b/.test(lower)) {
+    spec.onlyThisWeek = true;
+  }
+
+  // "every other week" / "biweekly" / "every N weeks"
+  if (/\b(every other week|bi[-\s]?weekly|every\s+two\s+weeks|every\s+2\s+weeks)\b/.test(lower)) {
+    spec.weekInterval = 2;
+  } else {
+    const everyNMatch = lower.match(/\bevery\s+(\d+)\s+weeks?\b/);
+    if (everyNMatch) {
+      const n = parseInt(everyNMatch[1], 10);
+      if (n >= 2) spec.weekInterval = n;
+    }
+  }
+
+  // "for 4 weeks" / "for four weeks"
+  const forWeeksNum = lower.match(/\bfor\s+(\d+)\s+weeks?\b/);
+  if (forWeeksNum) {
+    spec.maxWeeks = Math.max(1, parseInt(forWeeksNum[1], 10));
+  } else {
+    const forWeeksWord = lower.match(
+      /\bfor\s+(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+weeks?\b/
+    );
+    if (forWeeksWord) {
+      spec.maxWeeks = WORD_NUMBERS[forWeeksWord[1]];
+    }
+  }
+
+  // "until YYYY-MM-DD"
+  const isoUntil = lower.match(/\buntil\s+(\d{4}-\d{2}-\d{2})\b/);
+  if (isoUntil) {
+    spec.untilDateKey = isoUntil[1];
+  } else {
+    // "until December", "until Dec 15", "until December 2027", "until the end of December"
+    const monthUntil = lower.match(
+      /\buntil\s+(?:the\s+end\s+of\s+)?(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)(?:\s+(\d{1,2}))?(?:,?\s+(\d{4}))?\b/
+    );
+    if (monthUntil) {
+      const targetMonth = MONTH_LOOKUP[monthUntil[1]];
+      const anchor = anchorDateKey ? parseDateKey(anchorDateKey) : getRealToday();
+      let targetYear = monthUntil[3] ? parseInt(monthUntil[3], 10) : anchor.getFullYear();
+
+      // If no explicit year and target month is earlier in the year than anchor month, assume next year
+      if (!monthUntil[3] && targetMonth < anchor.getMonth()) {
+        targetYear += 1;
+      }
+
+      if (monthUntil[2]) {
+        const dayNum = Math.min(
+          parseInt(monthUntil[2], 10),
+          new Date(targetYear, targetMonth + 1, 0).getDate()
+        );
+        spec.untilDateKey = formatDateKey(new Date(targetYear, targetMonth, dayNum));
+      } else {
+        // End of that named month (e.g. "until December" -> Dec 31)
+        const lastDayOfMonth = new Date(targetYear, targetMonth + 1, 0);
+        spec.untilDateKey = formatDateKey(lastDayOfMonth);
+      }
+    }
+  }
+
+  return spec;
+}
+
+/**
+ * Compute whole-week delta between two Monday-aligned weeks for two YYYY-MM-DD dateKeys
+ */
+function getWeekDiff(anchorDateKey: string, targetDateKey: string): number {
+  const anchorMon = getMondayOfWeek(parseDateKey(anchorDateKey), 0);
+  const targetMon = getMondayOfWeek(parseDateKey(targetDateKey), 0);
+  const msPerWeek = 7 * 24 * 60 * 60 * 1000;
+  return Math.round((targetMon.getTime() - anchorMon.getTime()) / msPerWeek);
+}
+
+/**
  * Determines whether a task occurs on a specific calendar day.
- * Recurring activities (weekly, monthly, yearly, daily) automatically appear on all future
- * days/weeks/months/years that come on or after the starting date!
+ * Recurring activities appear automatically in all future weeks/months/years unless ended
+ * by `recurrenceEndDate`, `excludedDates`, or natural-language phrases in `notes`.
  */
 export function isTaskScheduledForDay(
   task: Task,
@@ -363,9 +544,19 @@ export function isTaskScheduledForDay(
 ): boolean {
   if (!task || !day) return false;
 
-  const repeatMode = task.repeat || 'weekly';
+  // Check single-occurrence exclusions (from "This occurrence only" delete/override)
+  if (task.excludedDates && task.excludedDates.includes(day.dateKey)) {
+    return false;
+  }
 
-  // If task has a starting dateKey, activities should automatically be added to every day/week/month/year that comes after
+  // Check explicit recurrence cutoff ("All future occurrences" delete/split)
+  if (task.recurrenceEndDate && day.dateKey > task.recurrenceEndDate) {
+    return false;
+  }
+
+  const repeatMode = task.repeat || 'once';
+
+  // Anchor check: occurrences start on or after anchor dateKey
   if (task.dateKey && day.dateKey < task.dateKey) {
     return false;
   }
@@ -374,15 +565,41 @@ export function isTaskScheduledForDay(
     return task.dateKey ? task.dateKey === day.dateKey : task.dayId === day.dayId;
   }
 
+  // Parse natural-language bounds from notes ("for 4 weeks", "until December", "only this week", "every other week")
+  const spec = parseRecurrenceSpec(task.notes, task.dateKey || day.dateKey);
+
+  if (spec.untilDateKey && day.dateKey > spec.untilDateKey) {
+    return false;
+  }
+
+  if (task.dateKey) {
+    const weekDiff = getWeekDiff(task.dateKey, day.dateKey);
+    if (spec.onlyThisWeek && weekDiff !== 0) {
+      return false;
+    }
+    if (spec.maxWeeks !== undefined && weekDiff >= spec.maxWeeks) {
+      return false;
+    }
+    if (repeatMode === 'weekly' && spec.weekInterval > 1 && weekDiff % spec.weekInterval !== 0) {
+      return false;
+    }
+  }
+
   if (repeatMode === 'weekly') {
     return task.dayId === day.dayId;
   }
 
   if (repeatMode === 'monthly') {
     if (task.dateKey) {
-      const taskDayNum = parseInt(task.dateKey.split('-')[2], 10);
-      const targetDayNum = parseInt(day.dateKey.split('-')[2], 10);
-      return taskDayNum === targetDayNum;
+      const anchorDayNum = parseInt(task.dateKey.split('-')[2], 10);
+      const targetDate = parseDateKey(day.dateKey);
+      const daysInTargetMonth = new Date(
+        targetDate.getFullYear(),
+        targetDate.getMonth() + 1,
+        0
+      ).getDate();
+      const effectiveTargetDay = Math.min(anchorDayNum, daysInTargetMonth);
+      return targetDate.getDate() === effectiveTargetDay;
     }
     return task.dayId === day.dayId;
   }
@@ -396,8 +613,7 @@ export function isTaskScheduledForDay(
     return task.dayId === day.dayId;
   }
 
-  // Default to weekly repetition across all future weeks
-  return task.dayId === day.dayId;
+  return false;
 }
 
 /**
@@ -411,9 +627,164 @@ export function isTaskCompletedOnDay(task: Task, dateKey?: string): boolean {
   if (!task.repeat || task.repeat === 'once') {
     return Boolean(task.completed);
   }
-  // For recurring tasks, if completed on initial dateKey
-  if (dateKey && task.dateKey === dateKey && task.completed) {
+  // For recurring tasks, only completedDates or legacy initial dateKey match
+  if (dateKey && task.dateKey === dateKey && task.completed && (!task.completedDates || task.completedDates.length === 0)) {
     return true;
   }
   return false;
 }
+
+/**
+ * Dynamically expands tasks (including recurring rules) into display occurrences for a set of days.
+ * Keeps stored recurrence rules single-instance in state/DB while generating display items per view.
+ */
+export function expandTasksForDays(
+  tasks: Task[],
+  days: { dayId: DayId; dateKey: string; dayNumber?: number }[]
+): Task[] {
+  const expanded: Task[] = [];
+  for (const day of days) {
+    for (const task of tasks) {
+      if (isTaskScheduledForDay(task, day)) {
+        const completedOnDay = isTaskCompletedOnDay(task, day.dateKey);
+        const isRecurring = Boolean(task.repeat && task.repeat !== 'once');
+        expanded.push({
+          ...task,
+          dayId: day.dayId,
+          dateKey: day.dateKey,
+          occurrenceDateKey: day.dateKey,
+          isRecurringInstance: isRecurring,
+          completed: completedOnDay,
+          status: completedOnDay ? 'completed' : task.status === 'active' ? 'active' : 'todo',
+        });
+      }
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Strips runtime-only occurrence fields and undefined values prior to saving or persisting.
+ */
+export function stripRuntimeTaskFields(task: Task): Task {
+  const clone: Record<string, any> = { ...task };
+  delete clone.occurrenceDateKey;
+  delete clone.isRecurringInstance;
+  Object.keys(clone).forEach((k) => {
+    if (clone[k] === undefined) {
+      delete clone[k];
+    }
+  });
+  return clone as Task;
+}
+
+/**
+ * Get normalized [start, end] minute bounds for a task within a 24h day.
+ */
+export function getTaskIntervalMinutes(task: {
+  time?: string;
+  endTime?: string;
+  duration?: string;
+}): { start: number; end: number } {
+  const start = timeToMinutes(task.time || '09:00');
+  const dur = durationToMinutes(task.duration, task.time, task.endTime);
+  const end = Math.min(1440, start + Math.max(5, dur));
+  return { start, end };
+}
+
+/**
+ * Returns true if [s1, e1) and [s2, e2) overlap cleanly.
+ */
+export function doTimeIntervalsOverlap(s1: number, e1: number, s2: number, e2: number): boolean {
+  return s1 < e2 && s2 < e1;
+}
+
+/**
+ * Find all placed activities (including recurring occurrences) on a target date that overlap
+ * with a candidate task's [start, end) window.
+ */
+export function findOverlappingTasks(
+  candidate: {
+    id?: string;
+    dayId: DayId;
+    dateKey?: string;
+    time: string;
+    endTime?: string;
+    duration?: string;
+  },
+  allTasks: Task[],
+  targetDay: { dayId: DayId; dateKey: string },
+  ignoreTaskIds: string[] = []
+): Task[] {
+  const dayOccurrences = expandTasksForDays(allTasks, [targetDay]);
+  const candInterval = getTaskIntervalMinutes(candidate);
+
+  return dayOccurrences
+    .filter((occ) => {
+      if (candidate.id && occ.id === candidate.id) return false;
+      if (ignoreTaskIds.includes(occ.id)) return false;
+      const occInterval = getTaskIntervalMinutes(occ);
+      return doTimeIntervalsOverlap(candInterval.start, candInterval.end, occInterval.start, occInterval.end);
+    })
+    .sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
+}
+
+export interface FreeSlotOption {
+  start: number;
+  end: number;
+  time: string;
+  endTime: string;
+}
+
+/**
+ * Find the next N free slots on a day that fit `durationMinutes` cleanly around all placed tasks.
+ */
+export function findNextFreeSlots(
+  dayOccurrences: Task[],
+  durationMinutes: number,
+  afterMinutes: number = 7 * 60,
+  count: number = 3,
+  ignoreTaskIds: string[] = []
+): FreeSlotOption[] {
+  const intervals = dayOccurrences
+    .filter((t) => !ignoreTaskIds.includes(t.id))
+    .map((t) => getTaskIntervalMinutes(t));
+
+  const results: FreeSlotOption[] = [];
+  const startCursor = Math.max(0, Math.floor(afterMinutes / 30) * 30);
+  const seenTimes = new Set<string>();
+
+  // Search from afterMinutes up to end of day, then wrap from 07:00 earlier in the day
+  const candidateStarts: number[] = [];
+  for (let m = startCursor; m + durationMinutes <= 23 * 60 + 30; m += 30) {
+    candidateStarts.push(m);
+  }
+  for (let m = 7 * 60; m < startCursor && m + durationMinutes <= 23 * 60 + 30; m += 30) {
+    candidateStarts.push(m);
+  }
+  // If still fewer than needed, try early hours 00:00-07:00
+  for (let m = 0; m < 7 * 60 && m + durationMinutes <= 23 * 60 + 30; m += 30) {
+    candidateStarts.push(m);
+  }
+
+  for (const s of candidateStarts) {
+    const e = s + durationMinutes;
+    const conflicts = intervals.some((iv) => doTimeIntervalsOverlap(s, e, iv.start, iv.end));
+    if (!conflicts) {
+      const tStr = minutesToTime(s);
+      if (!seenTimes.has(tStr)) {
+        seenTimes.add(tStr);
+        results.push({
+          start: s,
+          end: e,
+          time: tStr,
+          endTime: minutesToTime(e),
+        });
+        if (results.length >= count) break;
+      }
+    }
+  }
+
+  return results;
+}
+

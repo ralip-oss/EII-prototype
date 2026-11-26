@@ -32,6 +32,10 @@ export interface Task {
   isUploadedSchedule?: boolean;
   userId?: string;
   completedDates?: string[]; // Date keys for individual recurring completions
+  excludedDates?: string[]; // Date keys skipped for "This occurrence only" deletes/overrides
+  recurrenceEndDate?: string; // Inclusive YYYY-MM-DD cutoff when editing/deleting "All future occurrences"
+  occurrenceDateKey?: string; // Runtime-only generated occurrence dateKey
+  isRecurringInstance?: boolean; // Runtime-only flag for expanded recurring instances
 }
 
 export interface DayInfo {

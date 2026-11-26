@@ -15,7 +15,8 @@ interface EditTaskModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSaveTask: (updatedTask: Task) => void;
-  onDeleteTask: (taskId: string) => void;
+  onDeleteTask: (taskId: string, occurrenceDateKey?: string) => void;
+  onToggleTask?: (taskId: string, occurrenceDateKey?: string) => void;
   weekDays: CalendarDay[];
 }
 
@@ -25,6 +26,7 @@ export const EditTaskModal: React.FC<EditTaskModalProps> = ({
   onClose,
   onSaveTask,
   onDeleteTask,
+  onToggleTask,
   weekDays,
 }) => {
   const [title, setTitle] = useState('');
@@ -114,7 +116,7 @@ export const EditTaskModal: React.FC<EditTaskModalProps> = ({
 
   const handleDelete = () => {
     zenAudio.playChime();
-    onDeleteTask(task.id);
+    onDeleteTask(task.id, task.occurrenceDateKey || task.dateKey);
     onClose();
   };
 
@@ -133,27 +135,48 @@ export const EditTaskModal: React.FC<EditTaskModalProps> = ({
         />
 
         {/* Header */}
-        <div className="flex items-center justify-between pt-1">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between pt-1 gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <span
-              className="w-2.5 h-2.5 rounded-full"
+              className="w-2.5 h-2.5 rounded-full shrink-0"
               style={{ backgroundColor: color }}
             />
             <h2
               id="edit-task-title"
-              className="font-headline font-semibold text-lg sm:text-xl text-[#1b1c19] dark:text-white"
+              className="font-headline font-semibold text-lg sm:text-xl text-[#1b1c19] dark:text-white truncate"
             >
-              Edit Activity
+              {task.title}
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close dialog"
-            className="w-8 h-8 rounded-full flex items-center justify-center text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white hover:bg-[#f0eee9] dark:hover:bg-[#25262c] transition-colors"
-          >
-            <span className="material-symbols-outlined text-[18px]">close</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onToggleTask && (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleTask(task.id, task.occurrenceDateKey || task.dateKey);
+                  zenAudio.playChime();
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                  task.completed
+                    ? 'bg-[#006b5e] text-white'
+                    : 'bg-[#f0eee9] dark:bg-[#25262c] text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19]'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[14px]">
+                  {task.completed ? 'check_circle' : 'radio_button_unchecked'}
+                </span>
+                <span>{task.completed ? 'Done' : 'Complete'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close dialog"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white hover:bg-[#f0eee9] dark:hover:bg-[#25262c] transition-colors"
+            >
+              <span className="material-symbols-outlined text-[18px]">close</span>
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleSave} className="flex flex-col gap-4">
@@ -272,7 +295,7 @@ export const EditTaskModal: React.FC<EditTaskModalProps> = ({
                 </label>
                 <input
                   type="time"
-                  step="1800"
+                  step="60"
                   value={time}
                   onChange={(e) => handleStartTimeChange(e.target.value)}
                   className="w-full bg-white dark:bg-[#18191d] px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold text-[#1b1c19] dark:text-white border border-black/[0.05] dark:border-white/[0.06] focus:outline-none"
@@ -285,7 +308,7 @@ export const EditTaskModal: React.FC<EditTaskModalProps> = ({
                 </label>
                 <input
                   type="time"
-                  step="1800"
+                  step="60"
                   value={endTime}
                   onChange={(e) => handleEndTimeChange(e.target.value)}
                   className="w-full bg-white dark:bg-[#18191d] px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold text-[#1b1c19] dark:text-white border border-black/[0.05] dark:border-white/[0.06] focus:outline-none"

@@ -1,14 +1,14 @@
 import React, { useState } from 'react';
 import { DayId, Task } from '../types';
 import { HOTLINKED_ASSETS } from '../data/initialData';
-import { CalendarDay, durationToMinutes } from '../utils/dateUtils';
+import { CalendarDay, durationToMinutes, expandTasksForDays } from '../utils/dateUtils';
 import { zenAudio } from '../utils/audio';
 
 interface DayDetailProps {
   selectedDayId: DayId;
   onSelectDay: (dayId: DayId) => void;
   tasks: Task[];
-  onToggleTask: (taskId: string) => void;
+  onToggleTask: (taskId: string, occurrenceDateKey?: string) => void;
   onToggleChecklistItem: (taskId: string, itemId: string) => void;
   onAddTask: (task: Partial<Task>) => void;
   onOpenFocusTimer: () => void;
@@ -44,10 +44,8 @@ export const DayDetail: React.FC<DayDetailProps> = ({
     weekDays[3] ||
     weekDays[0];
 
-  // Filter tasks for this day
-  const dayTasks = tasks.filter(
-    (t) => t.dateKey === activeDay.dateKey || (!t.dateKey && t.dayId === selectedDayId)
-  );
+  // Filter & expand tasks (including recurring occurrences) for this day
+  const dayTasks = expandTasksForDays(tasks, [activeDay]);
   const totalTasks = dayTasks.length;
   const completedTasks = dayTasks.filter((t) => t.completed).length;
   const todoTasks = totalTasks - completedTasks;
@@ -71,9 +69,9 @@ export const DayDetail: React.FC<DayDetailProps> = ({
     return true;
   });
 
-  const handleToggleTask = (taskId: string) => {
+  const handleToggleTask = (task: Task) => {
     zenAudio.playChime();
-    onToggleTask(taskId);
+    onToggleTask(task.id, task.occurrenceDateKey || activeDay.dateKey);
   };
 
   const handleQuickAdd = (e: React.FormEvent) => {
@@ -82,6 +80,7 @@ export const DayDetail: React.FC<DayDetailProps> = ({
     onAddTask({
       title: quickInput.trim(),
       dayId: selectedDayId,
+      dateKey: activeDay.dateKey,
       time: '14:30',
       duration: '45m',
       category: 'Focus',
@@ -124,12 +123,9 @@ export const DayDetail: React.FC<DayDetailProps> = ({
       <div className="flex items-center gap-1.5 overflow-x-auto pb-3 mb-4 scrollbar-none">
         {weekDays.map((d) => {
           const isSelected = d.dayId === selectedDayId;
-          const countForDay = tasks.filter(
-            (t) => (t.dateKey === d.dateKey || (!t.dateKey && t.dayId === d.dayId)) && t.completed
-          ).length;
-          const totalForDay = tasks.filter(
-            (t) => t.dateKey === d.dateKey || (!t.dateKey && t.dayId === d.dayId)
-          ).length;
+          const dOccs = expandTasksForDays(tasks, [d]);
+          const countForDay = dOccs.filter((t) => t.completed).length;
+          const totalForDay = dOccs.length;
           return (
             <button
               key={d.dayId}
@@ -327,7 +323,7 @@ export const DayDetail: React.FC<DayDetailProps> = ({
                     {/* Timeline Interactive Pin */}
                     <button
                       type="button"
-                      onClick={() => handleToggleTask(task.id)}
+                      onClick={() => handleToggleTask(task)}
                       aria-label={`Toggle ${task.title}`}
                       className="relative z-10 mt-3 w-7 h-7 rounded-full bg-white dark:bg-[#18191d] flex items-center justify-center shadow-xs transition-transform group-hover:scale-105"
                     >

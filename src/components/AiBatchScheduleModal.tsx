@@ -1,7 +1,21 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Task, DayId } from '../types';
-import { CalendarDay, getTaskColor, getTodayDayId } from '../utils/dateUtils';
+import { CalendarDay, expandTasksForDays, getTaskColor, getTodayDayId } from '../utils/dateUtils';
 import { zenAudio } from '../utils/audio';
+
+interface UnplacedAlternative {
+  dayId: string;
+  dateKey?: string;
+  time: string;
+  endTime: string;
+  label?: string;
+}
+
+interface UnplacedActivityItem {
+  title: string;
+  reason?: string;
+  alternatives: UnplacedAlternative[];
+}
 
 interface AiBatchScheduleModalProps {
   isOpen: boolean;
@@ -43,6 +57,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   const [isRefining, setIsRefining] = useState(false);
   const [aiReasoning, setAiReasoning] = useState('');
   const [proposedActivities, setProposedActivities] = useState<any[]>([]);
+  const [unplacedActivities, setUnplacedActivities] = useState<UnplacedActivityItem[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [reviewViewMode, setReviewViewMode] = useState<'full-week' | 'by-group'>('full-week');
 
@@ -71,6 +86,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       setInputText('');
       setActivities([]);
       setProposedActivities([]);
+      setUnplacedActivities([]);
       setRefinementText('');
       setErrorMsg('');
       setExpandedActivities({});
@@ -81,6 +97,11 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   const existingBatchActivities = useMemo(
     () => existingActivities.filter((t) => t.isBatchAi),
     [existingActivities]
+  );
+
+  const expandedExistingActivities = useMemo(
+    () => expandTasksForDays(existingActivities, weekDays),
+    [existingActivities, weekDays]
   );
 
   const handleAddActivityFromInput = (e?: React.FormEvent) => {
@@ -213,7 +234,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               : a.latestHour,
           description: a.description,
         })),
-        existingActivities: existingActivities.map((t) => ({
+        existingActivities: expandedExistingActivities.map((t) => ({
           id: t.id,
           title: t.title,
           dayId: t.dayId,
@@ -221,6 +242,8 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
           time: t.time,
           duration: t.duration,
           endTime: t.endTime,
+          locked: Boolean(t.locked),
+          category: t.category,
         })),
         weekDays: weekDays.map((w) => ({
           dayId: w.dayId,
@@ -236,11 +259,13 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       });
 
       const data = await res.json();
-      if (data.scheduledActivities && data.scheduledActivities.length > 0) {
-        setProposedActivities(data.scheduledActivities);
+      const unplaced = Array.isArray(data.unplacedActivities) ? data.unplacedActivities : [];
+      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0) {
+        setProposedActivities(data.scheduledActivities || []);
+        setUnplacedActivities(unplaced);
         setAiReasoning(
           data.reasoning ||
-            'AI smartly arranged activities avoiding busy hours, respecting your time limits, and pacing focus blocks across the week.'
+            'AI smartly arranged activities avoiding busy and locked hours, respecting your time limits, and pacing focus blocks across the week.'
         );
         // By default, leave all accordion groups collapsed as requested
         setExpandedActivities({});
@@ -288,7 +313,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               : a.latestHour,
           description: a.description,
         })),
-        existingActivities: existingActivities.map((t) => ({
+        existingActivities: expandedExistingActivities.map((t) => ({
           id: t.id,
           title: t.title,
           dayId: t.dayId,
@@ -296,6 +321,8 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
           time: t.time,
           duration: t.duration,
           endTime: t.endTime,
+          locked: Boolean(t.locked),
+          category: t.category,
         })),
         weekDays: weekDays.map((w) => ({
           dayId: w.dayId,
@@ -313,8 +340,10 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       });
 
       const data = await res.json();
-      if (data.scheduledActivities && data.scheduledActivities.length > 0) {
-        setProposedActivities(data.scheduledActivities);
+      const unplaced = Array.isArray(data.unplacedActivities) ? data.unplacedActivities : [];
+      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0) {
+        setProposedActivities(data.scheduledActivities || []);
+        setUnplacedActivities(unplaced);
         setAiReasoning(
           data.reasoning ||
             'Adjusted weekly plan incorporating your requested modifications.'
@@ -330,6 +359,34 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     } finally {
       setIsRefining(false);
     }
+  };
+
+  const handleSelectUnplacedAlternative = (unplacedIdx: number, alt: UnplacedAlternative) => {
+    const item = unplacedActivities[unplacedIdx];
+    if (!item) return;
+    const matchingCfg = activities.find(
+      (a) => a.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+    );
+    const matchedDay = weekDays.find((d) => d.dayId === alt.dayId);
+
+    setProposedActivities((prev) => [
+      ...prev,
+      {
+        title: item.title,
+        dayId: alt.dayId,
+        dateKey: alt.dateKey || matchedDay?.dateKey,
+        time: alt.time,
+        endTime: alt.endTime,
+        duration: matchingCfg?.isCustomDuration && matchingCfg?.customMinutes
+          ? `${matchingCfg.customMinutes}m`
+          : matchingCfg?.duration || '1h',
+        repeat: matchingCfg?.repeat || 'weekly',
+        category: 'Focus',
+        notes: matchingCfg?.description || 'Placed using closest free slot alternative',
+      },
+    ]);
+    setUnplacedActivities((prev) => prev.filter((_, idx) => idx !== unplacedIdx));
+    zenAudio.playChime();
   };
 
   const handleRemoveProposedSession = (index: number) => {
@@ -992,6 +1049,65 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                 </div>
               </div>
 
+              {/* Unplaced Activities Warning + 3 Closest Alternatives */}
+              {unplacedActivities.length > 0 && (
+                <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <span className="material-symbols-outlined text-[20px] text-amber-600 dark:text-amber-400 shrink-0 mt-0.5">
+                      warning
+                    </span>
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                        {unplacedActivities.length === 1
+                          ? '1 activity could not fit in free slots'
+                          : `${unplacedActivities.length} activities could not fit in free slots`}
+                      </span>
+                      <span className="text-[11px] text-amber-800 dark:text-amber-300">
+                        Pick one of the closest available slots below to place it without overlapping locked activities.
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2.5">
+                    {unplacedActivities.map((uItem, uIdx) => (
+                      <div
+                        key={`${uItem.title}-${uIdx}`}
+                        className="p-3 rounded-lg bg-white dark:bg-[#18191d] border border-amber-500/20 flex flex-col gap-2"
+                      >
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-xs font-bold text-[#1b1c19] dark:text-white">
+                            {uItem.title}
+                          </span>
+                          {uItem.reason && (
+                            <span className="text-[11px] text-[#444748] dark:text-[#a1a1aa]">
+                              {uItem.reason}
+                            </span>
+                          )}
+                        </div>
+                        {uItem.alternatives && uItem.alternatives.length > 0 ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            {uItem.alternatives.slice(0, 3).map((alt, aIdx) => (
+                              <button
+                                key={`${alt.dayId}-${alt.time}-${aIdx}`}
+                                type="button"
+                                onClick={() => handleSelectUnplacedAlternative(uIdx, alt)}
+                                className="min-h-[44px] px-3 py-2 rounded-lg bg-[#2e4faa]/10 hover:bg-[#2e4faa] text-[#2e4faa] dark:text-[#7d9eff] hover:text-white border border-[#2e4faa]/25 text-xs font-semibold transition-colors cursor-pointer flex items-center justify-center text-center"
+                              >
+                                {alt.label || `${alt.dayId.toUpperCase()} ${alt.time} – ${alt.endTime}`}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] italic text-[#747878] dark:text-[#a1a1aa]">
+                            No open slots remaining this week.
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* WEEKLY PLAN VISUAL MOCKUP */}
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
@@ -1014,7 +1130,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                       const isToday = day.dayId === todayId;
 
                       const dayProposed = proposedActivities.filter((a) => a.dayId === day.dayId);
-                      const dayExisting = existingActivities.filter((a) => a.dayId === day.dayId);
+                      const dayExisting = expandedExistingActivities.filter((a) => a.dayId === day.dayId);
 
                       return (
                         <div
@@ -1050,17 +1166,24 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
 
                           <div className="flex flex-col gap-1 flex-1">
                             {/* Existing activities clearly styled with their real colors */}
-                            {dayExisting.map((act) => (
+                            {dayExisting.map((act, exIdx) => (
                               <div
-                                key={act.id}
+                                key={`${act.id}-${exIdx}`}
                                 className="px-1.5 py-1 rounded text-[9px] font-medium text-[#1b1c19] dark:text-white flex flex-col gap-0.5 border-l-2 bg-black/[0.03] dark:bg-white/[0.04] shadow-2xs"
                                 style={{ borderLeftColor: act.color || getTaskColor(act.title) }}
                                 title={`Existing: ${act.title} (${act.time} - ${act.endTime || ''})`}
                               >
                                 <div className="flex items-center justify-between gap-1">
-                                  <span className="font-semibold truncate">{act.title}</span>
+                                  <span className="font-semibold truncate flex items-center gap-0.5">
+                                    {act.locked && (
+                                      <span className="material-symbols-outlined text-[9px] text-[#2e4faa] dark:text-[#7d9eff] shrink-0">
+                                        lock
+                                      </span>
+                                    )}
+                                    <span className="truncate">{act.title}</span>
+                                  </span>
                                   <span className="text-[7px] uppercase px-1 rounded bg-black/[0.06] dark:bg-white/[0.08] text-[#747878] dark:text-[#a1a1aa] shrink-0 font-bold">
-                                    Existing
+                                    {act.locked ? 'Locked' : 'Existing'}
                                   </span>
                                 </div>
                                 <span className="font-mono text-[8px] text-[#747878] dark:text-[#a1a1aa]">
@@ -1163,7 +1286,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                         const isPast = todayIdx !== -1 && dayIdx < todayIdx;
                         const isToday = day.dayId === todayId;
 
-                        const dayExisting = existingActivities.filter((a) => a.dayId === day.dayId);
+                        const dayExisting = expandedExistingActivities.filter((a) => a.dayId === day.dayId);
                         const dayProposed = proposedActivities.filter((a) => a.dayId === day.dayId);
 
                         // Combine and sort chronologically by time

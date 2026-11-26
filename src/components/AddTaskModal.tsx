@@ -28,7 +28,8 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   const [category, setCategory] = useState('Focus');
   const [notes, setNotes] = useState('');
   const [hasReminder, setHasReminder] = useState(true);
-  const [isRepeat, setIsRepeat] = useState(false);
+  const [repeat, setRepeat] = useState<'once' | 'weekly' | 'monthly' | 'yearly'>('once');
+  const [isLocked, setIsLocked] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [showAddTag, setShowAddTag] = useState(false);
   const [newTagInput, setNewTagInput] = useState('');
@@ -43,6 +44,9 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   useEffect(() => {
     if (defaultDayId) {
       setSelectedDayId(defaultDayId);
+    }
+    if (isOpen) {
+      setIsSubmitted(false);
     }
   }, [defaultDayId, isOpen]);
 
@@ -73,12 +77,18 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
         category,
         notes,
         quietReminder: hasReminder,
+        repeat,
+        locked: isLocked,
         completed: false,
         status: 'todo',
       });
+      setTitle('');
+      setNotes('');
+      setRepeat('once');
+      setIsLocked(false);
       setIsSubmitted(false);
       onClose();
-    }, 400);
+    }, 250);
   };
 
   const handleAddNewCategory = (e: React.FormEvent) => {
@@ -488,6 +498,64 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
             </button>
           </div>
 
+          {/* Repeat & Lock Controls */}
+          <div className="flex flex-col gap-2 pt-1">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#444748] dark:text-[#a1a1aa]">
+                Repeat
+              </span>
+              <span className="text-[10px] text-[#747878] dark:text-[#a1a1aa]">
+                Supports notes like &ldquo;for 4 weeks&rdquo; or &ldquo;until December&rdquo;
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {(['once', 'weekly', 'monthly', 'yearly'] as const).map((rep) => (
+                <button
+                  key={rep}
+                  type="button"
+                  onClick={() => setRepeat(rep)}
+                  className={`py-2 rounded-xl text-xs font-semibold capitalize transition-all cursor-pointer ${
+                    repeat === rep
+                      ? 'bg-[#2e4faa] text-white shadow-xs'
+                      : 'bg-[#f5f3ee] dark:bg-[#212328] text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white'
+                  }`}
+                >
+                  {rep}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Lock in Place Toggle */}
+          <div className="flex items-center justify-between px-1 py-1">
+            <div className="flex items-center gap-2">
+              <span className={`material-symbols-outlined text-[18px] ${isLocked ? 'text-[#2e4faa] dark:text-[#7d9eff]' : 'text-[#444748] dark:text-[#a1a1aa]'}`}>
+                {isLocked ? 'lock' : 'lock_open'}
+              </span>
+              <div className="flex flex-col">
+                <span className="text-xs font-semibold text-[#1b1c19] dark:text-white">
+                  Lock Activity in Place
+                </span>
+                <span className="text-[11px] text-[#444748] dark:text-[#a1a1aa]">
+                  Protected from AI rescheduling &amp; dragging
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={isLocked}
+              onClick={() => setIsLocked(!isLocked)}
+              className={`w-10 h-6 rounded-full p-0.5 flex items-center transition-colors cursor-pointer ${
+                isLocked
+                  ? 'bg-[#2e4faa] justify-end'
+                  : 'bg-[#e4e2dd] dark:bg-[#2e3036] justify-start'
+              }`}
+            >
+              <span className="w-5 h-5 rounded-full bg-white shadow-xs"></span>
+            </button>
+          </div>
+
           {/* Bottom Action Row */}
           <div className="flex items-center justify-between pt-2 mt-1 border-t border-black/[0.04] dark:border-white/[0.04]">
             <button
@@ -498,31 +566,16 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
               Cancel
             </button>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setIsRepeat(!isRepeat)}
-                className={`hidden sm:flex items-center gap-1 px-3 py-2 text-xs font-semibold rounded-xl transition-colors ${
-                  isRepeat
-                    ? 'bg-[#2e4faa]/15 text-[#2e4faa] dark:text-[#7d9eff]'
-                    : 'bg-[#f5f3ee] dark:bg-[#212328] text-[#444748] dark:text-[#a1a1aa] hover:text-[#1b1c19] dark:hover:text-white'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[16px]">repeat</span>
-                <span>{isRepeat ? 'Repeats Weekly' : 'Repeat'}</span>
-              </button>
-
-              <button
-                type="submit"
-                disabled={isSubmitted}
-                className="px-5 py-2.5 rounded-xl bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] font-headline font-semibold text-xs hover:opacity-90 active:scale-95 transition-all shadow-[0_4px_16px_rgba(0,0,0,0.12)] flex items-center gap-1.5"
-              >
-                <span className="material-symbols-outlined text-[18px]">
-                  {isSubmitted ? 'done_all' : 'check'}
-                </span>
-                <span>{isSubmitted ? 'Saved' : 'Create Activity'}</span>
-              </button>
-            </div>
+            <button
+              type="submit"
+              disabled={isSubmitted}
+              className="px-5 py-2.5 rounded-xl bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] font-headline font-semibold text-xs hover:opacity-90 active:scale-95 transition-all shadow-[0_4px_16px_rgba(0,0,0,0.12)] flex items-center gap-1.5"
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                {isSubmitted ? 'done_all' : 'check'}
+              </span>
+              <span>{isSubmitted ? 'Saved' : 'Create Activity'}</span>
+            </button>
           </div>
         </form>
       </div>

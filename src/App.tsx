@@ -1,17 +1,40 @@
-import React, { useState, useEffect } from 'react';
-import { Task, DayId, HabitStick } from './types';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
-  INITIAL_TASKS,
-  INITIAL_HABIT_STICKS,
-} from './data/initialData';
+  collection,
+  query,
+  where,
+  onSnapshot,
+  doc,
+  setDoc,
+  deleteDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { Task, DayId, HabitStick } from './types';
+import { INITIAL_HABIT_STICKS } from './data/initialData';
 import {
   BASE_TODAY,
-  getRealToday,
   getTodayDayId,
   getWeekDays,
   formatWeekRange,
   getTaskColor,
+  addDaysToDateKey,
+  getDayIdFromDateKey,
+  buildCalendarDayFromDateKey,
+  findOverlappingTasks,
+  stripRuntimeTaskFields,
+  durationToMinutes,
+  minutesToTime,
+  timeToMinutes,
 } from './utils/dateUtils';
+import {
+  auth,
+  db,
+  signInWithGoogle,
+  logOut,
+  OperationType,
+  handleFirestoreError,
+} from './firebase/config';
 import { Header } from './components/Header';
 import { WeekOverview } from './components/WeekOverview';
 import { DayDetail } from './components/DayDetail';
@@ -22,14 +45,117 @@ import { UploadScheduleModal } from './components/UploadScheduleModal';
 import { HabitSticksModal } from './components/HabitSticksModal';
 import { ZenFocusTimer } from './components/ZenFocusTimer';
 import { SettingsModal } from './components/SettingsModal';
+import { RecurringActionModal } from './components/RecurringActionModal';
+import { OverlapDialog, OverlapResolutionPayload } from './components/OverlapDialog';
 import { Footer } from './components/Footer';
+
+interface PendingRecurringPrompt {
+  actionType: 'edit' | 'delete';
+  originalTask: Task;
+  updatedTask?: Task;
+  occurrenceDateKey: string;
+}
+
+interface PendingOverlapTransaction {
+  newTask: Task;
+  existingMutations: Task[];
+  deleteIds: string[];
+  ignoredIds: string[];
+  hadConflict: boolean;
+  lastResolutionSummary?: string;
+}
+
+function sanitizeId(id: string): string {
+  const cleaned = id.replace(/[^a-zA-Z0-9_-]/g, '-');
+  return (cleaned || `id-${Date.now()}`).slice(0, 128);
+}
+
+function sanitizeTaskForFirestore(task: Task, userId: string): Record<string, any> {
+  const base = stripRuntimeTaskFields(task);
+  const payload: Record<string, any> = {
+    id: sanitizeId(base.id),
+    userId,
+    title: (base.title || 'Untitled Activity').trim().slice(0, 200),
+    dayId: base.dayId || 'mon',
+    time: (base.time || '09:00').slice(0, 10),
+    completed: Boolean(base.completed),
+    status: base.status || 'todo',
+  };
+
+  if (base.dateKey) payload.dateKey = String(base.dateKey).slice(0, 30);
+  if (base.endTime) payload.endTime = String(base.endTime).slice(0, 10);
+  if (base.duration) payload.duration = String(base.duration).slice(0, 20);
+  if (base.category) payload.category = String(base.category).slice(0, 50);
+  if (base.color) payload.color = String(base.color).slice(0, 30);
+  if (base.locked !== undefined) payload.locked = Boolean(base.locked);
+  if (base.repeat) payload.repeat = base.repeat;
+  if (base.notes) payload.notes = String(base.notes).slice(0, 1000);
+  if (base.quietReminder !== undefined) payload.quietReminder = Boolean(base.quietReminder);
+  if (base.isBatchAi !== undefined) payload.isBatchAi = Boolean(base.isBatchAi);
+  if (base.isUploadedSchedule !== undefined) {
+    payload.isUploadedSchedule = Boolean(base.isUploadedSchedule);
+  }
+  if (base.recurrenceEndDate) {
+    payload.recurrenceEndDate = String(base.recurrenceEndDate).slice(0, 30);
+  }
+  if (Array.isArray(base.completedDates) && base.completedDates.length > 0) {
+    payload.completedDates = base.completedDates.slice(0, 400).map((d) => String(d).slice(0, 30));
+  }
+  if (Array.isArray(base.excludedDates) && base.excludedDates.length > 0) {
+    payload.excludedDates = base.excludedDates.slice(0, 400).map((d) => String(d).slice(0, 30));
+  }
+  if (Array.isArray(base.checklist)) payload.checklist = base.checklist;
+  if (base.location) payload.location = String(base.location).slice(0, 200);
+  if (base.attendees !== undefined) payload.attendees = base.attendees;
+  if (base.meetLink) payload.meetLink = String(base.meetLink).slice(0, 300);
+  if (base.focusPlaylist) payload.focusPlaylist = String(base.focusPlaylist).slice(0, 200);
+  if (base.isArchived !== undefined) payload.isArchived = Boolean(base.isArchived);
+
+  return payload;
+}
+
+function sanitizeHabitForFirestore(habit: HabitStick, userId: string): Record<string, any> {
+  const payload: Record<string, any> = {
+    id: sanitizeId(habit.id),
+    userId,
+    title: (habit.title || 'Habit').trim().slice(0, 100),
+    category: (habit.category || 'Daily').slice(0, 50),
+    completedDays: habit.completedDays || {
+      mon: false,
+      tue: false,
+      wed: false,
+      thu: false,
+      fri: false,
+      sat: false,
+      sun: false,
+    },
+  };
+  if (habit.color) payload.color = String(habit.color).slice(0, 30);
+  return payload;
+}
+
+function applyTransactionToTasks(baseTasks: Task[], tx: PendingOverlapTransaction): Task[] {
+  const deleteSet = new Set(tx.deleteIds);
+  const mutationMap = new Map(tx.existingMutations.map((m) => [m.id, m]));
+  const result = baseTasks
+    .filter((t) => !deleteSet.has(t.id))
+    .map((t) => (mutationMap.has(t.id) ? mutationMap.get(t.id)! : t));
+
+  // Add any newly created detached overrides in existingMutations
+  tx.existingMutations.forEach((m) => {
+    if (!baseTasks.some((t) => t.id === m.id) && !deleteSet.has(m.id)) {
+      result.push(m);
+    }
+  });
+
+  return result;
+}
 
 export default function App() {
   // Navigation View State
   const [currentView, setCurrentView] = useState<
     'week-overview' | 'day-detail' | 'weekly-review' | 'habits'
   >('week-overview');
-  // Real today automatically detected
   const [selectedDayId, setSelectedDayId] = useState<DayId>(getTodayDayId());
 
   // Modals
@@ -41,12 +167,21 @@ export default function App() {
   const [isHabitsModalOpen, setIsHabitsModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
+  // Task 1 & Task 3 Interactive Prompts
+  const [recurringPrompt, setRecurringPrompt] = useState<PendingRecurringPrompt | null>(null);
+  const [pendingOverlapTx, setPendingOverlapTx] = useState<PendingOverlapTransaction | null>(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  // Firebase Auth User
+  const [user, setUser] = useState<User | null>(null);
+  const migratedUidsRef = useRef<Set<string>>(new Set());
+
   // Theme State (Default to Light Canvas, fully toggleable)
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('weekly_theme');
       if (saved) return saved === 'dark';
-      return false; // Default Light Canvas
+      return false;
     }
     return false;
   });
@@ -58,7 +193,7 @@ export default function App() {
   const weekDays = getWeekDays(BASE_TODAY, weekOffset);
   const weekRangeText = formatWeekRange(weekDays);
 
-  // Activity & Habit State
+  // Activity & Habit State (loaded from localStorage for signed-out sessions, synced with Firestore when signed in)
   const [tasks, setTasks] = useState<Task[]>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('weekly_activities_v6');
@@ -94,6 +229,103 @@ export default function App() {
     }
     return 'Protect mid-morning hours for uninterrupted architectural decisions. Let Thursday research inform the sprint launch without rushing.';
   });
+
+  // Keep a ref of latest local tasks/habits for optional first-sign-in cloud migration
+  const localTasksRef = useRef<Task[]>(tasks);
+  localTasksRef.current = tasks;
+  const localHabitsRef = useRef<HabitStick[]>(habitSticks);
+  localHabitsRef.current = habitSticks;
+
+  // Auto-dismiss single-line status confirmation banner
+  useEffect(() => {
+    if (!statusBanner) return;
+    const timer = setTimeout(() => setStatusBanner(null), 4500);
+    return () => clearTimeout(timer);
+  }, [statusBanner]);
+
+  // Listen to Firebase Auth state
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+    });
+    return () => unsub();
+  }, []);
+
+  // Real-time Firestore Listeners when signed in
+  useEffect(() => {
+    if (!user) return;
+
+    const activitiesQuery = query(
+      collection(db, 'activities'),
+      where('userId', '==', user.uid)
+    );
+    const habitsQuery = query(
+      collection(db, 'habits'),
+      where('userId', '==', user.uid)
+    );
+
+    const unsubActivities = onSnapshot(
+      activitiesQuery,
+      async (snapshot) => {
+        if (snapshot.empty && !migratedUidsRef.current.has(user.uid)) {
+          migratedUidsRef.current.add(user.uid);
+          const guestTasks = localTasksRef.current;
+          if (guestTasks.length > 0) {
+            try {
+              const batch = writeBatch(db);
+              guestTasks.forEach((gt) => {
+                const docId = sanitizeId(gt.id);
+                const payload = sanitizeTaskForFirestore({ ...gt, id: docId }, user.uid);
+                batch.set(doc(db, 'activities', docId), payload);
+              });
+              await batch.commit();
+              return;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.WRITE, 'activities');
+            }
+          }
+        }
+        migratedUidsRef.current.add(user.uid);
+        const cloudTasks = snapshot.docs.map((d) => d.data() as Task);
+        setTasks(cloudTasks);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'activities');
+      }
+    );
+
+    const unsubHabits = onSnapshot(
+      habitsQuery,
+      async (snapshot) => {
+        if (snapshot.empty) {
+          const guestHabits = localHabitsRef.current;
+          if (guestHabits.length > 0) {
+            try {
+              const batch = writeBatch(db);
+              guestHabits.forEach((gh) => {
+                const docId = sanitizeId(gh.id);
+                batch.set(doc(db, 'habits', docId), sanitizeHabitForFirestore({ ...gh, id: docId }, user.uid));
+              });
+              await batch.commit();
+              return;
+            } catch (err) {
+              handleFirestoreError(err, OperationType.WRITE, 'habits');
+            }
+          }
+        }
+        const cloudHabits = snapshot.docs.map((d) => d.data() as HabitStick);
+        setHabitSticks(cloudHabits);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'habits');
+      }
+    );
+
+    return () => {
+      unsubActivities();
+      unsubHabits();
+    };
+  }, [user]);
 
   // Sync Theme with DOM
   useEffect(() => {
@@ -154,88 +386,527 @@ export default function App() {
         setIsFocusTimerOpen(false);
         setIsHabitsModalOpen(false);
         setIsSettingsOpen(false);
+        setRecurringPrompt(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
+  // Persistence helpers
+  const persistActivityChanges = async (upserts: Task[], deleteIds: string[] = []) => {
+    if (!user) return;
+    try {
+      const batch = writeBatch(db);
+      upserts.forEach((t) => {
+        const cleanId = sanitizeId(t.id);
+        batch.set(doc(db, 'activities', cleanId), sanitizeTaskForFirestore({ ...t, id: cleanId }, user.uid));
+      });
+      deleteIds.forEach((id) => {
+        batch.delete(doc(db, 'activities', sanitizeId(id)));
+      });
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'activities');
+    }
+  };
+
+  // Auth handlers
+  const handleSignIn = async () => {
+    try {
+      await signInWithGoogle();
+      setStatusBanner('Signed in with Google. Your schedule syncs across devices.');
+    } catch {
+      setStatusBanner('Sign-in was cancelled or could not be completed.');
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await logOut();
+      setStatusBanner('Signed out.');
+    } catch {
+      setStatusBanner('Could not sign out right now.');
+    }
+  };
+
+  // Active overlaps computation for Task 3 OverlapDialog
+  const { activeProjectedTasks, activeOverlaps } = useMemo(() => {
+    if (!pendingOverlapTx) {
+      return { activeProjectedTasks: tasks, activeOverlaps: [] as Task[] };
+    }
+    const projected = applyTransactionToTasks(tasks, pendingOverlapTx);
+    const baseDateKey =
+      pendingOverlapTx.newTask.dateKey ||
+      weekDays.find((d) => d.dayId === pendingOverlapTx.newTask.dayId)?.dateKey ||
+      weekDays[0]?.dateKey;
+
+    let foundOverlaps: Task[] = [];
+    if (baseDateKey) {
+      const targetDay = buildCalendarDayFromDateKey(baseDateKey);
+      foundOverlaps = findOverlappingTasks(
+        pendingOverlapTx.newTask,
+        projected,
+        targetDay,
+        pendingOverlapTx.ignoredIds
+      );
+
+      // For recurring tasks, also check next 3 weeks in case a one-off future occurrence overlaps
+      if (
+        foundOverlaps.length === 0 &&
+        pendingOverlapTx.newTask.repeat &&
+        pendingOverlapTx.newTask.repeat !== 'once'
+      ) {
+        const anchorDayId = pendingOverlapTx.newTask.dayId;
+        for (let w = 1; w <= 3; w++) {
+          const checkDays = getWeekDays(BASE_TODAY, weekOffset + w);
+          const checkDay = checkDays.find((d) => d.dayId === anchorDayId);
+          if (checkDay && (!pendingOverlapTx.newTask.dateKey || checkDay.dateKey >= pendingOverlapTx.newTask.dateKey)) {
+            const occ = findOverlappingTasks(
+              pendingOverlapTx.newTask,
+              projected,
+              checkDay,
+              pendingOverlapTx.ignoredIds
+            );
+            if (occ.length > 0) {
+              foundOverlaps = occ;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return { activeProjectedTasks: projected, activeOverlaps: foundOverlaps };
+  }, [pendingOverlapTx, tasks, weekDays, weekOffset]);
+
+  // Finalize and commit a staged transaction cleanly
+  const commitOverlapTransaction = (tx: PendingOverlapTransaction, message?: string) => {
+    const projected = applyTransactionToTasks(tasks, tx);
+    const cleanNewTask = stripRuntimeTaskFields(tx.newTask);
+    const existsInProjected = projected.some((t) => t.id === cleanNewTask.id);
+    const newNormTitle = cleanNewTask.title.trim().toLowerCase();
+
+    const finalTasks = (
+      existsInProjected
+        ? projected.map((t) => (t.id === cleanNewTask.id ? cleanNewTask : t))
+        : [...projected, cleanNewTask]
+    ).map((t) => {
+      if (t.id !== cleanNewTask.id && t.title.trim().toLowerCase() === newNormTitle && cleanNewTask.color) {
+        return { ...t, color: cleanNewTask.color };
+      }
+      return t;
+    });
+
+    setTasks(finalTasks);
+    setPendingOverlapTx(null);
+
+    // Sync changed records to Firestore
+    const changedToUpsert: Task[] = [cleanNewTask, ...tx.existingMutations];
+    finalTasks.forEach((t) => {
+      if (
+        t.id !== cleanNewTask.id &&
+        t.title.trim().toLowerCase() === newNormTitle &&
+        cleanNewTask.color &&
+        !changedToUpsert.some((u) => u.id === t.id)
+      ) {
+        changedToUpsert.push(t);
+      }
+    });
+    persistActivityChanges(changedToUpsert, tx.deleteIds);
+
+    if (tx.hadConflict) {
+      setStatusBanner(
+        message ||
+          tx.lastResolutionSummary ||
+          `Saved "${cleanNewTask.title}" (${cleanNewTask.time}${cleanNewTask.endTime ? `–${cleanNewTask.endTime}` : ''}).`
+      );
+    }
+  };
+
+  // Start or commit a transaction checking Task 3 overlaps first
+  const initiateSaveWithOverlapCheck = (
+    candidateTask: Task,
+    existingMutations: Task[] = [],
+    deleteIds: string[] = []
+  ) => {
+    const cleanCandidate = stripRuntimeTaskFields(candidateTask);
+    const tx: PendingOverlapTransaction = {
+      newTask: cleanCandidate,
+      existingMutations: existingMutations.map(stripRuntimeTaskFields),
+      deleteIds,
+      ignoredIds: [],
+      hadConflict: false,
+    };
+
+    const projected = applyTransactionToTasks(tasks, tx);
+    const baseDateKey =
+      cleanCandidate.dateKey ||
+      weekDays.find((d) => d.dayId === cleanCandidate.dayId)?.dateKey ||
+      weekDays[0]?.dateKey;
+
+    let overlaps: Task[] = [];
+    if (baseDateKey) {
+      const targetDay = buildCalendarDayFromDateKey(baseDateKey);
+      overlaps = findOverlappingTasks(cleanCandidate, projected, targetDay, []);
+      if (overlaps.length === 0 && cleanCandidate.repeat && cleanCandidate.repeat !== 'once') {
+        for (let w = 1; w <= 3; w++) {
+          const checkDays = getWeekDays(BASE_TODAY, weekOffset + w);
+          const checkDay = checkDays.find((d) => d.dayId === cleanCandidate.dayId);
+          if (checkDay && (!cleanCandidate.dateKey || checkDay.dateKey >= cleanCandidate.dateKey)) {
+            const occ = findOverlappingTasks(cleanCandidate, projected, checkDay, []);
+            if (occ.length > 0) {
+              overlaps = occ;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (overlaps.length === 0) {
+      commitOverlapTransaction(tx);
+    } else {
+      setPendingOverlapTx({ ...tx, hadConflict: true });
+    }
+  };
+
+  // Handle user choice inside Task 3 OverlapDialog
+  const handleResolveOverlap = (action: OverlapResolutionPayload) => {
+    if (!pendingOverlapTx) return;
+
+    if (action.type === 'cancel') {
+      const cancelledTitle = pendingOverlapTx.newTask.title;
+      setPendingOverlapTx(null);
+      setStatusBanner(`Cancelled saving "${cancelledTitle}".`);
+      return;
+    }
+
+    let nextTx: PendingOverlapTransaction = { ...pendingOverlapTx, hadConflict: true };
+    const currentOverlap = action.targetExistingTask || activeOverlaps[0];
+
+    if (action.type === 'keep-both' && currentOverlap) {
+      nextTx = {
+        ...nextTx,
+        ignoredIds: Array.from(new Set([...nextTx.ignoredIds, currentOverlap.id])),
+        lastResolutionSummary: `Kept both "${nextTx.newTask.title}" and "${currentOverlap.title}".`,
+      };
+    } else if (action.type === 'move-new' && action.newSlot) {
+      const updatedNewTask: Task = {
+        ...nextTx.newTask,
+        dayId: action.newSlot.dayId,
+        dateKey: action.newSlot.dateKey,
+        time: action.newSlot.time,
+        endTime: action.newSlot.endTime,
+      };
+      nextTx = {
+        ...nextTx,
+        newTask: updatedNewTask,
+        ignoredIds: [],
+        lastResolutionSummary: `Moved "${updatedNewTask.title}" to ${action.newSlot.dayId.toUpperCase()} ${action.newSlot.time}–${action.newSlot.endTime}.`,
+      };
+    } else if (action.type === 'move-existing' && action.newSlot && currentOverlap && !currentOverlap.locked) {
+      const isRecurringExisting = Boolean(currentOverlap.repeat && currentOverlap.repeat !== 'once');
+      const sourceTask =
+        activeProjectedTasks.find((t) => t.id === currentOverlap.id) || currentOverlap;
+
+      if (isRecurringExisting) {
+        const occKey = currentOverlap.occurrenceDateKey || currentOverlap.dateKey;
+        const excludedRule: Task = {
+          ...stripRuntimeTaskFields(sourceTask),
+          excludedDates: occKey
+            ? Array.from(new Set([...(sourceTask.excludedDates || []), occKey]))
+            : sourceTask.excludedDates,
+        };
+        const detachedMoved: Task = {
+          ...stripRuntimeTaskFields(sourceTask),
+          id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          repeat: 'once',
+          excludedDates: undefined,
+          recurrenceEndDate: undefined,
+          completedDates: undefined,
+          dayId: action.newSlot.dayId,
+          dateKey: action.newSlot.dateKey,
+          time: action.newSlot.time,
+          endTime: action.newSlot.endTime,
+        };
+        const filteredMutations = nextTx.existingMutations.filter((m) => m.id !== sourceTask.id);
+        nextTx = {
+          ...nextTx,
+          existingMutations: [...filteredMutations, excludedRule, detachedMoved],
+          lastResolutionSummary: `Moved "${currentOverlap.title}" to ${action.newSlot.dayId.toUpperCase()} ${action.newSlot.time}–${action.newSlot.endTime} and saved "${nextTx.newTask.title}".`,
+        };
+      } else {
+        const movedExisting: Task = {
+          ...stripRuntimeTaskFields(sourceTask),
+          dayId: action.newSlot.dayId,
+          dateKey: action.newSlot.dateKey,
+          time: action.newSlot.time,
+          endTime: action.newSlot.endTime,
+        };
+        const filteredMutations = nextTx.existingMutations.filter((m) => m.id !== sourceTask.id);
+        nextTx = {
+          ...nextTx,
+          existingMutations: [...filteredMutations, movedExisting],
+          lastResolutionSummary: `Moved "${currentOverlap.title}" to ${action.newSlot.dayId.toUpperCase()} ${action.newSlot.time}–${action.newSlot.endTime} and saved "${nextTx.newTask.title}".`,
+        };
+      }
+    } else if (action.type === 'replace' && currentOverlap && !currentOverlap.locked) {
+      const isRecurringExisting = Boolean(currentOverlap.repeat && currentOverlap.repeat !== 'once');
+      const sourceTask =
+        activeProjectedTasks.find((t) => t.id === currentOverlap.id) || currentOverlap;
+
+      if (isRecurringExisting) {
+        const occKey = currentOverlap.occurrenceDateKey || currentOverlap.dateKey;
+        const excludedRule: Task = {
+          ...stripRuntimeTaskFields(sourceTask),
+          excludedDates: occKey
+            ? Array.from(new Set([...(sourceTask.excludedDates || []), occKey]))
+            : sourceTask.excludedDates,
+        };
+        const filteredMutations = nextTx.existingMutations.filter((m) => m.id !== sourceTask.id);
+        nextTx = {
+          ...nextTx,
+          existingMutations: [...filteredMutations, excludedRule],
+          lastResolutionSummary: `Replaced "${currentOverlap.title}" with "${nextTx.newTask.title}".`,
+        };
+      } else {
+        nextTx = {
+          ...nextTx,
+          deleteIds: Array.from(new Set([...nextTx.deleteIds, currentOverlap.id])),
+          existingMutations: nextTx.existingMutations.filter((m) => m.id !== currentOverlap.id),
+          lastResolutionSummary: `Replaced "${currentOverlap.title}" with "${nextTx.newTask.title}".`,
+        };
+      }
+    }
+
+    // Re-check for overlaps after applying user's choice
+    const projectedAfterChoice = applyTransactionToTasks(tasks, nextTx);
+    const baseDateKey =
+      nextTx.newTask.dateKey ||
+      weekDays.find((d) => d.dayId === nextTx.newTask.dayId)?.dateKey ||
+      weekDays[0]?.dateKey;
+
+    let remainingOverlaps: Task[] = [];
+    if (baseDateKey) {
+      const targetDay = buildCalendarDayFromDateKey(baseDateKey);
+      remainingOverlaps = findOverlappingTasks(
+        nextTx.newTask,
+        projectedAfterChoice,
+        targetDay,
+        nextTx.ignoredIds
+      );
+    }
+
+    if (remainingOverlaps.length === 0) {
+      commitOverlapTransaction(nextTx, nextTx.lastResolutionSummary);
+    } else {
+      setPendingOverlapTx(nextTx);
+    }
+  };
+
+  // Handle user choice inside Task 1 RecurringActionModal
+  const handleRecurringScopeChoice = (scope: 'this' | 'future') => {
+    if (!recurringPrompt) return;
+    const { actionType, originalTask, updatedTask, occurrenceDateKey } = recurringPrompt;
+    setRecurringPrompt(null);
+
+    if (actionType === 'delete') {
+      if (scope === 'this') {
+        const updatedRule: Task = {
+          ...stripRuntimeTaskFields(originalTask),
+          excludedDates: occurrenceDateKey
+            ? Array.from(new Set([...(originalTask.excludedDates || []), occurrenceDateKey]))
+            : originalTask.excludedDates,
+        };
+        setTasks((prev) => prev.map((t) => (t.id === originalTask.id ? updatedRule : t)));
+        persistActivityChanges([updatedRule]);
+        setStatusBanner(`Removed this occurrence of "${originalTask.title}".`);
+      } else {
+        if (!originalTask.dateKey || occurrenceDateKey <= originalTask.dateKey) {
+          setTasks((prev) => prev.filter((t) => t.id !== originalTask.id));
+          persistActivityChanges([], [originalTask.id]);
+        } else {
+          const cappedRule: Task = {
+            ...stripRuntimeTaskFields(originalTask),
+            recurrenceEndDate: addDaysToDateKey(occurrenceDateKey, -1),
+          };
+          setTasks((prev) => prev.map((t) => (t.id === originalTask.id ? cappedRule : t)));
+          persistActivityChanges([cappedRule]);
+        }
+        setStatusBanner(`Removed future occurrences of "${originalTask.title}".`);
+      }
+      return;
+    }
+
+    if (actionType === 'edit' && updatedTask) {
+      if (scope === 'this') {
+        const excludedRule: Task = {
+          ...stripRuntimeTaskFields(originalTask),
+          excludedDates: occurrenceDateKey
+            ? Array.from(new Set([...(originalTask.excludedDates || []), occurrenceDateKey]))
+            : originalTask.excludedDates,
+        };
+        const resolvedDateKey = updatedTask.dateKey || occurrenceDateKey;
+        const detachedSingle: Task = {
+          ...stripRuntimeTaskFields(updatedTask),
+          id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          repeat: 'once',
+          excludedDates: undefined,
+          recurrenceEndDate: undefined,
+          completedDates: undefined,
+          dateKey: resolvedDateKey,
+          dayId: resolvedDateKey ? getDayIdFromDateKey(resolvedDateKey) : updatedTask.dayId,
+        };
+        initiateSaveWithOverlapCheck(detachedSingle, [excludedRule]);
+      } else {
+        if (!originalTask.dateKey || occurrenceDateKey <= originalTask.dateKey) {
+          const cleanUpdated: Task = stripRuntimeTaskFields({
+            ...updatedTask,
+            id: originalTask.id,
+          });
+          initiateSaveWithOverlapCheck(cleanUpdated);
+        } else {
+          const cappedRule: Task = {
+            ...stripRuntimeTaskFields(originalTask),
+            recurrenceEndDate: addDaysToDateKey(occurrenceDateKey, -1),
+          };
+          const newStartKey = updatedTask.dateKey || occurrenceDateKey;
+          const futureRule: Task = {
+            ...stripRuntimeTaskFields(updatedTask),
+            id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            dateKey: newStartKey,
+            dayId: getDayIdFromDateKey(newStartKey),
+            excludedDates: undefined,
+            recurrenceEndDate: undefined,
+            completedDates: undefined,
+          };
+          initiateSaveWithOverlapCheck(futureRule, [cappedRule]);
+        }
+      }
+    }
+  };
+
   // Handlers
   const handleToggleTheme = () => {
     setIsDark((prev) => !prev);
   };
 
-  const handleToggleTask = (taskId: string) => {
-    setTasks((prev) =>
-      prev.map((t) => {
-        if (t.id === taskId) {
-          const nextCompleted = !t.completed;
-          return {
-            ...t,
-            completed: nextCompleted,
-            status: nextCompleted ? 'completed' : 'todo',
-          };
-        }
-        return t;
-      })
-    );
+  const handleToggleTask = (taskId: string, occurrenceDateKey?: string) => {
+    const target = tasks.find((t) => t.id === taskId);
+    if (!target) return;
+
+    let updated: Task;
+    if (target.repeat && target.repeat !== 'once' && occurrenceDateKey) {
+      const existingCompletedDates = target.completedDates || [];
+      const alreadyDone = existingCompletedDates.includes(occurrenceDateKey);
+      const nextDates = alreadyDone
+        ? existingCompletedDates.filter((d) => d !== occurrenceDateKey)
+        : [...existingCompletedDates, occurrenceDateKey];
+      updated = {
+        ...target,
+        completedDates: nextDates,
+      };
+    } else {
+      const nextCompleted = !target.completed;
+      updated = {
+        ...target,
+        completed: nextCompleted,
+        status: nextCompleted ? 'completed' : 'todo',
+      };
+    }
+
+    setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+    persistActivityChanges([updated]);
   };
 
   const handleToggleChecklistItem = (taskId: string, itemId: string) => {
+    let changedTask: Task | null = null;
     setTasks((prev) =>
       prev.map((t) => {
         if (t.id === taskId && t.checklist) {
           const updatedChecklist = t.checklist.map((item) =>
             item.id === itemId ? { ...item, done: !item.done } : item
           );
-          return { ...t, checklist: updatedChecklist };
+          changedTask = { ...t, checklist: updatedChecklist };
+          return changedTask;
         }
         return t;
       })
     );
+    if (changedTask) persistActivityChanges([changedTask]);
   };
 
   const handleAddTask = (newTask: Partial<Task>) => {
-    const matchedDay = weekDays.find((d) => d.dayId === (newTask.dayId || selectedDayId));
-    const title = newTask.title || 'Untitled Task';
-    const normTitle = title.trim().toLowerCase();
+    const dayId = newTask.dayId || selectedDayId;
+    const matchedDay = weekDays.find((d) => d.dayId === dayId);
+    const title = (newTask.title || 'Untitled Activity').trim();
+    const normTitle = title.toLowerCase();
     const existingSameTitle = tasks.find((t) => t.title.trim().toLowerCase() === normTitle);
     const color = existingSameTitle?.color || newTask.color || getTaskColor(title);
 
+    const startTime = newTask.time || '14:00';
+    const durMins = durationToMinutes(newTask.duration, startTime, newTask.endTime);
+    const endTime = newTask.endTime || minutesToTime(timeToMinutes(startTime) + durMins);
+
     const taskToAdd: Task = {
-      id: `task-${Date.now()}`,
+      id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       title,
       color,
-      dayId: newTask.dayId || selectedDayId,
+      dayId,
       dateKey: newTask.dateKey || matchedDay?.dateKey,
-      time: newTask.time || '14:00',
+      time: startTime,
       duration: newTask.duration || '1h',
-      endTime: newTask.endTime,
+      endTime,
+      repeat: newTask.repeat || 'once',
+      locked: Boolean(newTask.locked),
       category: newTask.category || 'Focus',
       completed: false,
       status: 'todo',
       notes: newTask.notes,
       quietReminder: newTask.quietReminder,
     };
-    setTasks((prev) => [...prev, taskToAdd]);
+
+    initiateSaveWithOverlapCheck(taskToAdd);
   };
 
   const handleUpdateTask = (updatedTask: Task) => {
-    setTasks((prev) => {
-      const updatedNorm = updatedTask.title.trim().toLowerCase();
-      return prev.map((t) => {
-        if (t.id === updatedTask.id) return updatedTask;
-        // Tasks with the same name (case-insensitive) share the same color!
-        if (t.title.trim().toLowerCase() === updatedNorm && updatedTask.color) {
-          return { ...t, color: updatedTask.color };
-        }
-        return t;
+    const orig = tasks.find((t) => t.id === updatedTask.id);
+    if (!orig) return;
+
+    const cleanUpdated = stripRuntimeTaskFields(updatedTask);
+
+    if (orig.repeat && orig.repeat !== 'once') {
+      const occKey =
+        updatedTask.occurrenceDateKey || updatedTask.dateKey || orig.dateKey || weekDays[0]?.dateKey || '';
+      setRecurringPrompt({
+        actionType: 'edit',
+        originalTask: orig,
+        updatedTask: cleanUpdated,
+        occurrenceDateKey: occKey,
       });
-    });
+      return;
+    }
+
+    initiateSaveWithOverlapCheck(cleanUpdated);
   };
 
-  const handleDeleteTask = (taskId: string) => {
+  const handleDeleteTask = (taskId: string, occurrenceDateKey?: string) => {
+    const orig = tasks.find((t) => t.id === taskId);
+    if (!orig) return;
+
+    if (orig.repeat && orig.repeat !== 'once') {
+      const occKey = occurrenceDateKey || orig.dateKey || weekDays[0]?.dateKey || '';
+      setRecurringPrompt({
+        actionType: 'delete',
+        originalTask: orig,
+        occurrenceDateKey: occKey,
+      });
+      return;
+    }
+
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
+    persistActivityChanges([], [taskId]);
   };
 
   const handleOpenAddTask = (dayId?: DayId) => {
@@ -249,20 +920,22 @@ export default function App() {
   };
 
   const handleToggleHabitDay = (habitId: string, dayId: DayId) => {
-    setHabitSticks((prev) =>
-      prev.map((h) => {
-        if (h.id === habitId) {
-          return {
-            ...h,
-            completedDays: {
-              ...h.completedDays,
-              [dayId]: !h.completedDays[dayId],
-            },
-          };
-        }
-        return h;
-      })
-    );
+    const target = habitSticks.find((h) => h.id === habitId);
+    if (!target) return;
+    const updated: HabitStick = {
+      ...target,
+      completedDays: {
+        ...target.completedDays,
+        [dayId]: !target.completedDays[dayId],
+      },
+    };
+    setHabitSticks((prev) => prev.map((h) => (h.id === habitId ? updated : h)));
+    if (user) {
+      setDoc(
+        doc(db, 'habits', sanitizeId(updated.id)),
+        sanitizeHabitForFirestore(updated, user.uid)
+      ).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `habits/${updated.id}`));
+    }
   };
 
   const handleAddHabit = (title: string, category: string, color: string) => {
@@ -271,16 +944,36 @@ export default function App() {
       title,
       category,
       color,
-      completedDays: { mon: false, tue: false, wed: false, thu: false, fri: false, sat: false, sun: false },
+      completedDays: {
+        mon: false,
+        tue: false,
+        wed: false,
+        thu: false,
+        fri: false,
+        sat: false,
+        sun: false,
+      },
     };
     setHabitSticks((prev) => [...prev, newStick]);
+    if (user) {
+      setDoc(
+        doc(db, 'habits', sanitizeId(newStick.id)),
+        sanitizeHabitForFirestore(newStick, user.uid)
+      ).catch((err) => handleFirestoreError(err, OperationType.CREATE, `habits/${newStick.id}`));
+    }
   };
 
   const handleDeleteHabit = (habitId: string) => {
     setHabitSticks((prev) => prev.filter((h) => h.id !== habitId));
+    if (user) {
+      deleteDoc(doc(db, 'habits', sanitizeId(habitId))).catch((err) =>
+        handleFirestoreError(err, OperationType.DELETE, `habits/${habitId}`)
+      );
+    }
   };
 
   const handleBatchAddActivities = (newActivities: Task[]) => {
+    const toPersist: Task[] = [];
     setTasks((prev) => {
       const updated = [...prev];
       newActivities.forEach((newAct) => {
@@ -288,19 +981,22 @@ export default function App() {
         const existingSameTitle = updated.find(
           (t) => t.title.trim().toLowerCase() === normTitle
         );
-        const color =
-          existingSameTitle?.color || newAct.color || getTaskColor(newAct.title);
-        updated.push({
+        const color = existingSameTitle?.color || newAct.color || getTaskColor(newAct.title);
+        const cleanAct = stripRuntimeTaskFields({
           ...newAct,
           isBatchAi: true,
           color,
         });
+        updated.push(cleanAct);
+        toPersist.push(cleanAct);
       });
       return updated;
     });
+    persistActivityChanges(toPersist);
   };
 
   const handleUploadScheduleActivities = (newActivities: Task[]) => {
+    const toPersist: Task[] = [];
     setTasks((prev) => {
       const updated = [...prev];
       newActivities.forEach((newAct) => {
@@ -308,24 +1004,32 @@ export default function App() {
         const existingSameTitle = updated.find(
           (t) => t.title.trim().toLowerCase() === normTitle
         );
-        const color =
-          existingSameTitle?.color || newAct.color || getTaskColor(newAct.title);
-        updated.push({
+        const color = existingSameTitle?.color || newAct.color || getTaskColor(newAct.title);
+        const cleanAct = stripRuntimeTaskFields({
           ...newAct,
           isBatchAi: false,
           isUploadedSchedule: true,
           color,
         });
+        updated.push(cleanAct);
+        toPersist.push(cleanAct);
       });
       return updated;
     });
+    persistActivityChanges(toPersist);
   };
 
   const handleRemoveAllBatchActivities = () => {
+    const idsToDelete = tasks.filter((t) => t.isBatchAi).map((t) => t.id);
     setTasks((prev) => prev.filter((t) => !t.isBatchAi));
+    if (idsToDelete.length > 0) {
+      persistActivityChanges([], idsToDelete);
+    }
   };
 
   const handleResetData = () => {
+    const oldTaskIds = tasks.map((t) => t.id);
+    const oldHabitIds = habitSticks.map((h) => h.id);
     setTasks([]);
     setHabitSticks(INITIAL_HABIT_STICKS);
     setAnchorIntention(
@@ -333,12 +1037,23 @@ export default function App() {
     );
     setWeekOffset(0);
     localStorage.removeItem('weekly_activities_v6');
+    localStorage.removeItem('weekly_habits_v4');
     localStorage.removeItem('weekly_habits_v3');
     localStorage.removeItem('weekly_anchor_intention_v3');
+    if (user) {
+      persistActivityChanges([], oldTaskIds);
+      const batch = writeBatch(db);
+      oldHabitIds.forEach((hid) => batch.delete(doc(db, 'habits', sanitizeId(hid))));
+      INITIAL_HABIT_STICKS.forEach((h) => {
+        const hid = sanitizeId(h.id);
+        batch.set(doc(db, 'habits', hid), sanitizeHabitForFirestore({ ...h, id: hid }, user.uid));
+      });
+      batch.commit().catch((err) => handleFirestoreError(err, OperationType.WRITE, 'habits'));
+    }
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#fbf9f4] dark:bg-[#0f0f12] text-[#1b1c19] dark:text-[#f2f0ea] transition-colors duration-300">
+    <div className="min-h-screen flex flex-col bg-[#fbf9f4] dark:bg-[#0f0f12] text-[#1b1c19] dark:text-[#f2f0ea] transition-colors duration-300 overflow-x-hidden">
       {/* Top Fixed Header */}
       <Header
         currentView={currentView}
@@ -363,10 +1078,22 @@ export default function App() {
           setWeekOffset(0);
           setSelectedDayId(getTodayDayId());
         }}
+        user={
+          user
+            ? {
+                uid: user.uid,
+                displayName: user.displayName,
+                email: user.email,
+                photoURL: user.photoURL,
+              }
+            : null
+        }
+        onSignIn={handleSignIn}
+        onSignOut={handleSignOut}
       />
 
       {/* Main Content Area */}
-      <main className="flex-1 w-full pt-16 sm:pt-20">
+      <main className="flex-1 w-full pt-24 lg:pt-20">
         {currentView === 'week-overview' && (
           <WeekOverview
             tasks={tasks}
@@ -379,6 +1106,13 @@ export default function App() {
             onOpenUploadSchedule={() => setIsUploadScheduleOpen(true)}
             onRemoveAllBatchActivities={handleRemoveAllBatchActivities}
             weekDays={weekDays}
+            weekOffset={weekOffset}
+            onPrevWeek={() => setWeekOffset((prev) => prev - 1)}
+            onNextWeek={() => setWeekOffset((prev) => prev + 1)}
+            onResetToday={() => {
+              setWeekOffset(0);
+              setSelectedDayId(getTodayDayId());
+            }}
             anchorIntention={anchorIntention}
             onUpdateAnchorIntention={setAnchorIntention}
             habitSticks={habitSticks}
@@ -421,7 +1155,6 @@ export default function App() {
                 + Add Habit Stick
               </button>
             </div>
-            {/* Quick in-page habit sticks display */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {habitSticks.map((habit) => (
                 <div
@@ -474,6 +1207,19 @@ export default function App() {
         )}
       </main>
 
+      {/* Single-line Result Confirmation Toast */}
+      {statusBanner && (
+        <div
+          role="status"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] max-w-[92vw] sm:max-w-lg px-4 py-2.5 rounded-full bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] text-xs font-semibold shadow-lg flex items-center gap-2 animate-fadeIn"
+        >
+          <span className="material-symbols-outlined text-[16px] text-[#8df1de] dark:text-[#006b5e]">
+            check_circle
+          </span>
+          <span className="truncate">{statusBanner}</span>
+        </div>
+      )}
+
       {/* Footer */}
       <Footer />
 
@@ -491,7 +1237,7 @@ export default function App() {
         isOpen={isAiBatchOpen}
         onClose={() => setIsAiBatchOpen(false)}
         onAddBatchActivities={handleBatchAddActivities}
-        onDeleteTask={handleDeleteTask}
+        onDeleteTask={(id) => handleDeleteTask(id)}
         onRemoveAllBatchActivities={handleRemoveAllBatchActivities}
         existingActivities={tasks}
         weekDays={weekDays}
@@ -503,6 +1249,26 @@ export default function App() {
         onClose={() => setIsUploadScheduleOpen(false)}
         onAddBatchActivities={handleUploadScheduleActivities}
         weekDays={weekDays}
+      />
+
+      {/* Recurring Action Scope Modal (Task 1: This occurrence only vs All future occurrences) */}
+      <RecurringActionModal
+        isOpen={Boolean(recurringPrompt)}
+        actionType={recurringPrompt?.actionType || 'edit'}
+        task={recurringPrompt?.originalTask || null}
+        occurrenceDateKey={recurringPrompt?.occurrenceDateKey || ''}
+        onSelectScope={handleRecurringScopeChoice}
+        onCancel={() => setRecurringPrompt(null)}
+      />
+
+      {/* Overlap Warning Q&A Dialog (Task 3) */}
+      <OverlapDialog
+        isOpen={Boolean(pendingOverlapTx) && activeOverlaps.length > 0}
+        newTask={pendingOverlapTx?.newTask || null}
+        overlaps={activeOverlaps}
+        allTasks={activeProjectedTasks}
+        weekDays={weekDays}
+        onResolve={handleResolveOverlap}
       />
 
       {/* Habit Sticks Modal */}
