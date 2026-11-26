@@ -47,6 +47,13 @@ import { ZenFocusTimer } from './components/ZenFocusTimer';
 import { SettingsModal } from './components/SettingsModal';
 import { RecurringActionModal } from './components/RecurringActionModal';
 import { OverlapDialog, OverlapResolutionPayload } from './components/OverlapDialog';
+import { RuleConfirmationModal } from './components/RuleConfirmationModal';
+import {
+  UnclearInstructionItem,
+  UserRuleSpec,
+  extractUserRulesDeterministic,
+  validateZeroRuleViolations,
+} from './utils/userRules';
 import { Footer } from './components/Footer';
 
 interface PendingRecurringPrompt {
@@ -54,6 +61,7 @@ interface PendingRecurringPrompt {
   originalTask: Task;
   updatedTask?: Task;
   occurrenceDateKey: string;
+  ruleSummary?: string;
 }
 
 interface PendingOverlapTransaction {
@@ -63,6 +71,13 @@ interface PendingOverlapTransaction {
   ignoredIds: string[];
   hadConflict: boolean;
   lastResolutionSummary?: string;
+  ruleSummary?: string;
+}
+
+interface PendingSingleClarification {
+  mode: 'add' | 'edit';
+  task: Task;
+  unclearQuestions: UnclearInstructionItem[];
 }
 
 function sanitizeId(id: string): string {
@@ -170,6 +185,8 @@ export default function App() {
   // Task 1 & Task 3 Interactive Prompts
   const [recurringPrompt, setRecurringPrompt] = useState<PendingRecurringPrompt | null>(null);
   const [pendingOverlapTx, setPendingOverlapTx] = useState<PendingOverlapTransaction | null>(null);
+  const [pendingSingleClarification, setPendingSingleClarification] =
+    useState<PendingSingleClarification | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   // Firebase Auth User
@@ -521,6 +538,8 @@ export default function App() {
           tx.lastResolutionSummary ||
           `Saved "${cleanNewTask.title}" (${cleanNewTask.time}${cleanNewTask.endTime ? `–${cleanNewTask.endTime}` : ''}).`
       );
+    } else if (tx.ruleSummary) {
+      setStatusBanner(tx.ruleSummary);
     }
   };
 
@@ -528,7 +547,8 @@ export default function App() {
   const initiateSaveWithOverlapCheck = (
     candidateTask: Task,
     existingMutations: Task[] = [],
-    deleteIds: string[] = []
+    deleteIds: string[] = [],
+    ruleSummary?: string
   ) => {
     const cleanCandidate = stripRuntimeTaskFields(candidateTask);
     const tx: PendingOverlapTransaction = {
@@ -537,6 +557,7 @@ export default function App() {
       deleteIds,
       ignoredIds: [],
       hadConflict: false,
+      ruleSummary,
     };
 
     const projected = applyTransactionToTasks(tasks, tx);
@@ -708,7 +729,7 @@ export default function App() {
   // Handle user choice inside Task 1 RecurringActionModal
   const handleRecurringScopeChoice = (scope: 'this' | 'future') => {
     if (!recurringPrompt) return;
-    const { actionType, originalTask, updatedTask, occurrenceDateKey } = recurringPrompt;
+    const { actionType, originalTask, updatedTask, occurrenceDateKey, ruleSummary } = recurringPrompt;
     setRecurringPrompt(null);
 
     if (actionType === 'delete') {
@@ -758,14 +779,14 @@ export default function App() {
           dateKey: resolvedDateKey,
           dayId: resolvedDateKey ? getDayIdFromDateKey(resolvedDateKey) : updatedTask.dayId,
         };
-        initiateSaveWithOverlapCheck(detachedSingle, [excludedRule]);
+        initiateSaveWithOverlapCheck(detachedSingle, [excludedRule], [], ruleSummary);
       } else {
         if (!originalTask.dateKey || occurrenceDateKey <= originalTask.dateKey) {
           const cleanUpdated: Task = stripRuntimeTaskFields({
             ...updatedTask,
             id: originalTask.id,
           });
-          initiateSaveWithOverlapCheck(cleanUpdated);
+          initiateSaveWithOverlapCheck(cleanUpdated, [], [], ruleSummary);
         } else {
           const cappedRule: Task = {
             ...stripRuntimeTaskFields(originalTask),
@@ -781,7 +802,7 @@ export default function App() {
             recurrenceEndDate: undefined,
             completedDates: undefined,
           };
-          initiateSaveWithOverlapCheck(futureRule, [cappedRule]);
+          initiateSaveWithOverlapCheck(futureRule, [cappedRule], [], ruleSummary);
         }
       }
     }
@@ -837,6 +858,117 @@ export default function App() {
     if (changedTask) persistActivityChanges([changedTask]);
   };
 
+  const applySingleTaskRulesAndProceed = (
+    mode: 'add' | 'edit',
+    candidateTask: Task,
+    skipClarificationCheck = false
+  ): { ok: boolean; task?: Task; summaryLine?: string } => {
+    if (!candidateTask.notes || !candidateTask.notes.trim()) {
+      return { ok: true, task: candidateTask };
+    }
+
+    const extracted = extractUserRulesDeterministic(candidateTask.notes, {
+      targetHint: candidateTask.title.toLowerCase(),
+      refDate: BASE_TODAY,
+    });
+
+    if (!skipClarificationCheck && extracted.unclearQuestions.length > 0) {
+      setPendingSingleClarification({
+        mode,
+        task: candidateTask,
+        unclearQuestions: extracted.unclearQuestions,
+      });
+      return { ok: false };
+    }
+
+    if (extracted.rules.length === 0) {
+      return { ok: true, task: candidateTask };
+    }
+
+    const report = validateZeroRuleViolations([candidateTask], extracted.rules, {
+      defaultAnchorDateKey: candidateTask.dateKey,
+    });
+
+    if (report.unfollowableInstructions.length > 0) {
+      setStatusBanner(
+        `Could not apply rule: ${report.unfollowableInstructions[0].reason}`
+      );
+      return { ok: false };
+    }
+
+    if (report.removedItems.length > 0 || report.acceptedTasks.length === 0) {
+      const why = report.removedItems[0]?.reason || 'violates your note constraint';
+      setStatusBanner(`Blocked "${candidateTask.title}": ${why}.`);
+      return { ok: false };
+    }
+
+    return {
+      ok: true,
+      task: report.acceptedTasks[0],
+      summaryLine: report.summaryLine,
+    };
+  };
+
+  const handleConfirmSingleClarification = (
+    editedRules: UserRuleSpec[],
+    answers: Record<string, string>
+  ) => {
+    if (!pendingSingleClarification) return;
+    const { mode, task } = pendingSingleClarification;
+    setPendingSingleClarification(null);
+
+    const extraNotes = Object.values(answers)
+      .map((v) => v.trim())
+      .filter(Boolean);
+    const mergedNotes = [task.notes || '', ...extraNotes].filter(Boolean).join('. ');
+    const clarifiedTask: Task = { ...task, notes: mergedNotes };
+
+    const extraRules =
+      editedRules.length > 0
+        ? editedRules
+        : extractUserRulesDeterministic(mergedNotes, {
+            targetHint: clarifiedTask.title.toLowerCase(),
+            refDate: BASE_TODAY,
+          }).rules;
+
+    const report = validateZeroRuleViolations([clarifiedTask], extraRules, {
+      defaultAnchorDateKey: clarifiedTask.dateKey,
+    });
+    if (report.removedItems.length > 0 || report.acceptedTasks.length === 0) {
+      setStatusBanner(
+        `Blocked "${clarifiedTask.title}": ${report.removedItems[0]?.reason || 'violates rule'}.`
+      );
+      return;
+    }
+
+    const finalTask = report.acceptedTasks[0];
+    if (mode === 'add') {
+      initiateSaveWithOverlapCheck(finalTask, [], [], report.summaryLine);
+    } else {
+      handleUpdateTaskWithClarified(finalTask, report.summaryLine);
+    }
+  };
+
+  const handleUpdateTaskWithClarified = (cleanUpdated: Task, ruleSummary?: string) => {
+    const orig = tasks.find((t) => t.id === cleanUpdated.id);
+    if (!orig) return;
+
+    if (orig.repeat && orig.repeat !== 'once') {
+      const occKey =
+        cleanUpdated.occurrenceDateKey || cleanUpdated.dateKey || orig.dateKey || weekDays[0]?.dateKey || '';
+      setRecurringPrompt({
+        actionType: 'edit',
+        originalTask: orig,
+        updatedTask: cleanUpdated,
+        occurrenceDateKey: occKey,
+        ruleSummary,
+      });
+      return;
+    }
+
+    initiateSaveWithOverlapCheck(cleanUpdated, [], [], ruleSummary);
+  };
+
   const handleAddTask = (newTask: Partial<Task>) => {
     const dayId = newTask.dayId || selectedDayId;
     const matchedDay = weekDays.find((d) => d.dayId === dayId);
@@ -867,7 +999,10 @@ export default function App() {
       quietReminder: newTask.quietReminder,
     };
 
-    initiateSaveWithOverlapCheck(taskToAdd);
+    const ruleCheck = applySingleTaskRulesAndProceed('add', taskToAdd);
+    if (!ruleCheck.ok || !ruleCheck.task) return;
+
+    initiateSaveWithOverlapCheck(ruleCheck.task, [], [], ruleCheck.summaryLine);
   };
 
   const handleUpdateTask = (updatedTask: Task) => {
@@ -875,6 +1010,10 @@ export default function App() {
     if (!orig) return;
 
     const cleanUpdated = stripRuntimeTaskFields(updatedTask);
+    const ruleCheck = applySingleTaskRulesAndProceed('edit', cleanUpdated);
+    if (!ruleCheck.ok || !ruleCheck.task) return;
+
+    const enforcedUpdated = ruleCheck.task;
 
     if (orig.repeat && orig.repeat !== 'once') {
       const occKey =
@@ -882,13 +1021,14 @@ export default function App() {
       setRecurringPrompt({
         actionType: 'edit',
         originalTask: orig,
-        updatedTask: cleanUpdated,
+        updatedTask: enforcedUpdated,
         occurrenceDateKey: occKey,
+        ruleSummary: ruleCheck.summaryLine,
       });
       return;
     }
 
-    initiateSaveWithOverlapCheck(cleanUpdated);
+    initiateSaveWithOverlapCheck(enforcedUpdated, [], [], ruleCheck.summaryLine);
   };
 
   const handleDeleteTask = (taskId: string, occurrenceDateKey?: string) => {
@@ -972,7 +1112,7 @@ export default function App() {
     }
   };
 
-  const handleBatchAddActivities = (newActivities: Task[]) => {
+  const handleBatchAddActivities = (newActivities: Task[], summaryLine?: string) => {
     const toPersist: Task[] = [];
     setTasks((prev) => {
       const updated = [...prev];
@@ -993,9 +1133,10 @@ export default function App() {
       return updated;
     });
     persistActivityChanges(toPersist);
+    if (summaryLine) setStatusBanner(summaryLine);
   };
 
-  const handleUploadScheduleActivities = (newActivities: Task[]) => {
+  const handleUploadScheduleActivities = (newActivities: Task[], summaryLine?: string) => {
     const toPersist: Task[] = [];
     setTasks((prev) => {
       const updated = [...prev];
@@ -1017,6 +1158,7 @@ export default function App() {
       return updated;
     });
     persistActivityChanges(toPersist);
+    if (summaryLine) setStatusBanner(summaryLine);
   };
 
   const handleRemoveAllBatchActivities = () => {
@@ -1269,6 +1411,16 @@ export default function App() {
         allTasks={activeProjectedTasks}
         weekDays={weekDays}
         onResolve={handleResolveOverlap}
+      />
+
+      {/* Single-Activity Unclear Rule Clarification (Step 4) */}
+      <RuleConfirmationModal
+        isOpen={Boolean(pendingSingleClarification)}
+        rules={[]}
+        unclearQuestions={pendingSingleClarification?.unclearQuestions || []}
+        confirmLabel="Apply & Save Activity"
+        onConfirm={handleConfirmSingleClarification}
+        onCancel={() => setPendingSingleClarification(null)}
       />
 
       {/* Habit Sticks Modal */}

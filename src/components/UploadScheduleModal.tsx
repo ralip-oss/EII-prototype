@@ -1,12 +1,19 @@
 import React, { useState, useRef } from 'react';
 import { Task, DayId } from '../types';
-import { CalendarDay, getTaskColor, getTodayDayId } from '../utils/dateUtils';
+import { CalendarDay, getTaskColor, getTodayDayId, formatDateKey, getRealToday } from '../utils/dateUtils';
+import {
+  UserRuleSpec,
+  UnclearInstructionItem,
+  validateZeroRuleViolations,
+  extractUserRulesDeterministic,
+} from '../utils/userRules';
+import { RuleConfirmationModal } from './RuleConfirmationModal';
 import { zenAudio } from '../utils/audio';
 
 interface UploadScheduleModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onAddBatchActivities: (newActivities: Task[]) => void;
+  onAddBatchActivities: (newActivities: Task[], summaryLine?: string) => void;
   weekDays: CalendarDay[];
 }
 
@@ -14,10 +21,13 @@ interface EditableExtractedItem {
   id: string;
   title: string;
   dayId: DayId;
+  dateKey?: string;
   time: string;
   endTime: string;
   duration?: string;
   repeat: 'once' | 'weekly' | 'monthly' | 'yearly';
+  recurrenceEndDate?: string;
+  excludedDates?: string[];
   locked: boolean;
   category: string;
   notes: string;
@@ -47,6 +57,15 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
   const [errorMessage, setErrorMessage] = useState('');
   const [scheduleTitle, setScheduleTitle] = useState('Extracted Schedule');
   const [extractedItems, setExtractedItems] = useState<EditableExtractedItem[]>([]);
+  const [confirmedRules, setConfirmedRules] = useState<UserRuleSpec[]>([]);
+  const [pendingRuleBundle, setPendingRuleBundle] = useState<{
+    rules: UserRuleSpec[];
+    unclearQuestions: UnclearInstructionItem[];
+  } | null>(null);
+  const [ruleSummaryLine, setRuleSummaryLine] = useState('');
+  const [unfollowableWarnings, setUnfollowableWarnings] = useState<
+    { ruleSummary: string; reason: string }[]
+  >([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!isOpen) return null;
@@ -73,11 +92,12 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
     }
   };
 
-  const handleStartAnalysis = async () => {
+  const runImageAnalysisWithRules = async (rulesToEnforce: UserRuleSpec[]) => {
     if (!selectedFile || !imagePreviewUrl) return;
-
     setIsAnalyzing(true);
     setErrorMessage('');
+    setRuleSummaryLine('');
+    setUnfollowableWarnings([]);
 
     try {
       const todayId = getTodayDayId();
@@ -86,6 +106,7 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
         mimeType: selectedFile.type || 'image/jpeg',
         userDescription: userDescription.trim(),
         currentDayId: todayId,
+        confirmedRules: rulesToEnforce,
         weekDays: weekDays.map((w) => ({
           dayId: w.dayId,
           dayName: w.dayName,
@@ -100,33 +121,143 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
       });
 
       const data = await res.json();
-      if (data.activities && Array.isArray(data.activities) && data.activities.length > 0) {
+      if (res.ok && Array.isArray(data.activities)) {
+        // Also run shared client-side validation pass to guarantee zero rule violations
+        const verified = validateZeroRuleViolations(data.activities, rulesToEnforce, {
+          treatAllAsClassSchedule: true,
+          defaultAnchorDateKey: weekDays[0]?.dateKey,
+        });
+
         setScheduleTitle(data.scheduleTitle || 'Extracted Schedule');
-        setExtractedItems(
-          data.activities.map((a: any, idx: number) => ({
-            id: `item-${Date.now()}-${idx}`,
-            title: a.title || 'Scheduled Activity',
-            dayId: (a.dayId as DayId) || todayId,
-            time: a.time || '09:00',
-            endTime: a.endTime || '10:00',
-            duration: a.duration || '1h',
-            repeat: a.repeat === 'once' || a.repeat === 'monthly' || a.repeat === 'yearly' ? a.repeat : 'weekly',
-            locked: Boolean(a.locked),
-            category: a.category || 'Focus',
-            notes: a.notes || '',
-          }))
+        setConfirmedRules(rulesToEnforce);
+        setRuleSummaryLine(data.ruleReport?.summaryLine || verified.summaryLine || '');
+        setUnfollowableWarnings(
+          data.ruleReport?.unfollowableInstructions || verified.unfollowableInstructions || []
         );
-        setStep('review');
-        zenAudio.playChime();
-      } else {
-        throw new Error(data.message || 'Could not parse any activities from this image.');
+
+        if (verified.acceptedTasks.length === 0 && (data.ruleReport?.removedCount || verified.removedCount) > 0) {
+          setExtractedItems([]);
+          setStep('review');
+          zenAudio.playChime();
+          return;
+        }
+
+        if (verified.acceptedTasks.length > 0) {
+          setExtractedItems(
+            verified.acceptedTasks.map((a: any, idx: number) => ({
+              id: `item-${Date.now()}-${idx}`,
+              title: a.title || 'Scheduled Activity',
+              dayId: (a.dayId as DayId) || todayId,
+              dateKey: a.dateKey,
+              time: a.time || '09:00',
+              endTime: a.endTime || '10:00',
+              duration: a.duration || '1h',
+              repeat:
+                a.repeat === 'once' || a.repeat === 'monthly' || a.repeat === 'yearly'
+                  ? a.repeat
+                  : 'weekly',
+              recurrenceEndDate: a.recurrenceEndDate,
+              excludedDates: a.excludedDates,
+              locked: Boolean(a.locked),
+              category: a.category || 'Focus',
+              notes: a.notes || '',
+            }))
+          );
+          setStep('review');
+          zenAudio.playChime();
+          return;
+        }
       }
+      throw new Error(data.message || 'Could not parse any activities from this image.');
     } catch (err: any) {
       console.error('Image analysis error:', err);
-      setErrorMessage(err.message || 'AI could not read the schedule from this image. Please try another image.');
+      setErrorMessage(
+        err.message || 'AI could not read the schedule from this image. Please try another image.'
+      );
     } finally {
       setIsAnalyzing(false);
     }
+  };
+
+  const handleStartAnalysis = async () => {
+    if (!selectedFile || !imagePreviewUrl) return;
+
+    const trimmedDesc = userDescription.trim();
+    if (!trimmedDesc) {
+      setConfirmedRules([]);
+      await runImageAnalysisWithRules([]);
+      return;
+    }
+
+    setIsAnalyzing(true);
+    setErrorMessage('');
+    try {
+      const res = await fetch('/api/gemini/extract-user-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          texts: [trimmedDesc],
+          contextTitle: 'classes',
+          referenceDateKey: formatDateKey(getRealToday()),
+        }),
+      });
+      const extracted = await res.json();
+      const rules: UserRuleSpec[] = Array.isArray(extracted.rules) ? extracted.rules : [];
+      const unclearQuestions: UnclearInstructionItem[] = Array.isArray(extracted.unclearQuestions)
+        ? extracted.unclearQuestions
+        : [];
+
+      if (rules.length > 0 || unclearQuestions.length > 0) {
+        setIsAnalyzing(false);
+        setPendingRuleBundle({ rules, unclearQuestions });
+        return;
+      }
+
+      setConfirmedRules([]);
+      await runImageAnalysisWithRules([]);
+    } catch {
+      const local = extractUserRulesDeterministic(trimmedDesc, { targetHint: 'classes' });
+      if (local.rules.length > 0 || local.unclearQuestions.length > 0) {
+        setIsAnalyzing(false);
+        setPendingRuleBundle(local);
+        return;
+      }
+      await runImageAnalysisWithRules([]);
+    }
+  };
+
+  const handleConfirmRulesAndAnalyze = async (
+    userConfirmedRules: UserRuleSpec[],
+    clarificationAnswers: Record<string, string>
+  ) => {
+    let finalRules = [...userConfirmedRules];
+    const extraTexts = Object.values(clarificationAnswers)
+      .map((v) => v.trim())
+      .filter(Boolean);
+
+    if (extraTexts.length > 0) {
+      try {
+        const res = await fetch('/api/gemini/extract-user-rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            texts: extraTexts,
+            contextTitle: 'classes',
+            referenceDateKey: formatDateKey(getRealToday()),
+          }),
+        });
+        const extraExtracted = await res.json();
+        if (Array.isArray(extraExtracted.rules)) {
+          finalRules = [...finalRules, ...extraExtracted.rules];
+        }
+      } catch {
+        const localExtra = extractUserRulesDeterministic(extraTexts, { targetHint: 'classes' });
+        finalRules = [...finalRules, ...localExtra.rules];
+      }
+    }
+
+    setPendingRuleBundle(null);
+    await runImageAnalysisWithRules(finalRules);
   };
 
   const handleUpdateItem = (id: string, updates: Partial<EditableExtractedItem>) => {
@@ -159,18 +290,20 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
   const handleConfirmAndAddToSchedule = () => {
     if (extractedItems.length === 0) return;
 
-    const newTasks: Task[] = extractedItems.map((item) => {
+    const rawTasks: Task[] = extractedItems.map((item) => {
       const matchedDay = weekDays.find((d) => d.dayId === item.dayId);
       return {
         id: `img-act-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
         title: item.title.trim() || 'Untitled Activity',
         dayId: item.dayId,
-        dateKey: matchedDay?.dateKey,
+        dateKey: item.dateKey || matchedDay?.dateKey,
         time: item.time || '09:00',
         endTime: item.endTime || '10:00',
         duration: item.duration || '1h',
         category: item.category || 'Focus',
         repeat: item.repeat || 'weekly',
+        recurrenceEndDate: item.recurrenceEndDate,
+        excludedDates: item.excludedDates,
         locked: Boolean(item.locked),
         notes: item.notes || '',
         color: getTaskColor(item.title),
@@ -181,7 +314,13 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
       };
     });
 
-    onAddBatchActivities(newTasks);
+    // Step 6 & 7: Re-enforce rules right before saving
+    const finalReport = validateZeroRuleViolations(rawTasks, confirmedRules, {
+      treatAllAsClassSchedule: true,
+      defaultAnchorDateKey: weekDays[0]?.dateKey,
+    });
+
+    onAddBatchActivities(finalReport.acceptedTasks, finalReport.summaryLine || ruleSummaryLine);
     zenAudio.playChime();
     onClose();
   };
@@ -335,6 +474,22 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
 
           {step === 'review' && (
             <div className="flex flex-col gap-4">
+              {ruleSummaryLine && (
+                <div className="p-3 rounded-xl bg-[#2e4faa]/10 border border-[#2e4faa]/25 flex items-center gap-2 text-xs font-semibold text-[#2e4faa] dark:text-[#7d9eff]">
+                  <span className="material-symbols-outlined text-[16px] shrink-0">rule</span>
+                  <span>{ruleSummaryLine}</span>
+                </div>
+              )}
+
+              {unfollowableWarnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col gap-1 text-xs text-amber-900 dark:text-amber-200">
+                  <span className="font-bold">Some rules could not be applied:</span>
+                  {unfollowableWarnings.map((w, idx) => (
+                    <span key={idx}>• {w.ruleSummary}: {w.reason}</span>
+                  ))}
+                </div>
+              )}
+
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-[#1b1c19] dark:text-white">
                   {extractedItems.length} Activities Detected
@@ -488,6 +643,11 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
                           Locked
                         </span>
                       )}
+                      {item.recurrenceEndDate && item.repeat !== 'once' && (
+                        <span className="text-[10px] text-[#2e4faa] dark:text-[#7d9eff] font-mono font-semibold">
+                          Ends {item.recurrenceEndDate}
+                        </span>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -547,6 +707,16 @@ export const UploadScheduleModal: React.FC<UploadScheduleModalProps> = ({
           )}
         </div>
       </div>
+
+      <RuleConfirmationModal
+        isOpen={Boolean(pendingRuleBundle)}
+        rules={pendingRuleBundle?.rules || []}
+        unclearQuestions={pendingRuleBundle?.unclearQuestions || []}
+        confirmLabel="Confirm Rules & Analyze Image"
+        isSubmitting={isAnalyzing}
+        onConfirm={handleConfirmRulesAndAnalyze}
+        onCancel={() => setPendingRuleBundle(null)}
+      />
     </div>
   );
 };

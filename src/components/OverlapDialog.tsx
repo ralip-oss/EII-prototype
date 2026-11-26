@@ -96,7 +96,8 @@ export const OverlapDialog: React.FC<OverlapDialogProps> = ({
       durMins,
       startSearch,
       3,
-      newTask.id ? [newTask.id] : []
+      newTask.id ? [newTask.id] : [],
+      { task: newTask, day: activePickerDay }
     );
   }, [newTask, activePickerDay, allTasks, conflictDateKey]);
 
@@ -125,7 +126,14 @@ export const OverlapDialog: React.FC<OverlapDialogProps> = ({
       activePickerDay.dateKey === conflictDateKey
         ? timeToMinutes(currentOverlap.time || '07:00') + 30
         : 7 * 60;
-    return findNextFreeSlots(dayOccs, durMins, startSearch, 3, [currentOverlap.id]);
+    return findNextFreeSlots(
+      dayOccs,
+      durMins,
+      startSearch,
+      3,
+      [currentOverlap.id],
+      { task: currentOverlap, day: activePickerDay }
+    );
   }, [currentOverlap, newTask, activePickerDay, allTasks, conflictDateKey]);
 
   if (!isOpen || !newTask || !currentOverlap) return null;

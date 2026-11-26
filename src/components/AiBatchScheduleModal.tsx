@@ -1,6 +1,20 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Task, DayId } from '../types';
-import { CalendarDay, expandTasksForDays, getTaskColor, getTodayDayId } from '../utils/dateUtils';
+import {
+  CalendarDay,
+  expandTasksForDays,
+  formatDateKey,
+  getRealToday,
+  getTaskColor,
+  getTodayDayId,
+} from '../utils/dateUtils';
+import {
+  UnclearInstructionItem,
+  UserRuleSpec,
+  extractUserRulesDeterministic,
+  validateZeroRuleViolations,
+} from '../utils/userRules';
+import { RuleConfirmationModal } from './RuleConfirmationModal';
 import { zenAudio } from '../utils/audio';
 
 interface UnplacedAlternative {
@@ -20,7 +34,7 @@ interface UnplacedActivityItem {
 interface AiBatchScheduleModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onAddBatchActivities: (newActivities: Task[]) => void;
+  onAddBatchActivities: (newActivities: Task[], summaryLine?: string) => void;
   onDeleteTask?: (taskId: string) => void;
   onRemoveAllBatchActivities?: () => void;
   existingActivities: Task[];
@@ -68,6 +82,18 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   const [refinementText, setRefinementText] = useState('');
   const [showActiveBatchList, setShowActiveBatchList] = useState(false);
 
+  // User-priority extracted rules confirmation & enforcement state
+  const [confirmedRules, setConfirmedRules] = useState<UserRuleSpec[]>([]);
+  const [pendingRuleBundle, setPendingRuleBundle] = useState<{
+    mode: 'initial' | 'refine';
+    rules: UserRuleSpec[];
+    unclearQuestions: UnclearInstructionItem[];
+  } | null>(null);
+  const [ruleSummaryLine, setRuleSummaryLine] = useState('');
+  const [unfollowableWarnings, setUnfollowableWarnings] = useState<
+    { ruleSummary: string; reason: string }[]
+  >([]);
+
   // Validation: Check if any activity has custom duration set to 0 or blank
   const hasZeroTimeError = useMemo(() => {
     return activities.some(
@@ -91,6 +117,10 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       setErrorMsg('');
       setExpandedActivities({});
       setShowActiveBatchList(false);
+      setConfirmedRules([]);
+      setPendingRuleBundle(null);
+      setRuleSummaryLine('');
+      setUnfollowableWarnings([]);
     }
   }, [isOpen]);
 
@@ -204,15 +234,18 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     }));
   };
 
-  const handleRunAiScheduling = async () => {
+  const runAiSchedulingWithRules = async (rulesToEnforce: UserRuleSpec[]) => {
     if (activities.length === 0) return;
     setIsLoading(true);
     setErrorMsg('');
+    setRuleSummaryLine('');
+    setUnfollowableWarnings([]);
 
     try {
       const todayId = getTodayDayId();
       const payload = {
         currentDayId: todayId,
+        confirmedRules: rulesToEnforce,
         activities: activities.map((a) => ({
           title: a.title,
           frequency: a.frequency,
@@ -260,14 +293,21 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
 
       const data = await res.json();
       const unplaced = Array.isArray(data.unplacedActivities) ? data.unplacedActivities : [];
-      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0) {
-        setProposedActivities(data.scheduledActivities || []);
+      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0 || data.ruleReport) {
+        const verified = validateZeroRuleViolations(data.scheduledActivities || [], rulesToEnforce, {
+          defaultAnchorDateKey: weekDays[0]?.dateKey,
+        });
+        setConfirmedRules(rulesToEnforce);
+        setProposedActivities(verified.acceptedTasks);
         setUnplacedActivities(unplaced);
+        setRuleSummaryLine(data.ruleReport?.summaryLine || verified.summaryLine || '');
+        setUnfollowableWarnings(
+          data.ruleReport?.unfollowableInstructions || verified.unfollowableInstructions || []
+        );
         setAiReasoning(
           data.reasoning ||
             'AI smartly arranged activities avoiding busy and locked hours, respecting your time limits, and pacing focus blocks across the week.'
         );
-        // By default, leave all accordion groups collapsed as requested
         setExpandedActivities({});
         setStep('review');
         zenAudio.playChime();
@@ -282,8 +322,54 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     }
   };
 
-  // User requested plan refinement with changes text box
-  const handleRefineSchedule = async () => {
+  const handleRunAiScheduling = async () => {
+    if (activities.length === 0) return;
+
+    const descTexts = activities
+      .map((a) => (a.description && a.description.trim() ? `${a.title}: ${a.description.trim()}` : ''))
+      .filter(Boolean);
+
+    if (descTexts.length === 0) {
+      await runAiSchedulingWithRules([]);
+      return;
+    }
+
+    setIsLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/gemini/extract-user-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          texts: descTexts,
+          referenceDateKey: formatDateKey(getRealToday()),
+        }),
+      });
+      const extracted = await res.json();
+      const rules: UserRuleSpec[] = Array.isArray(extracted.rules) ? extracted.rules : [];
+      const unclearQuestions: UnclearInstructionItem[] = Array.isArray(extracted.unclearQuestions)
+        ? extracted.unclearQuestions
+        : [];
+
+      if (rules.length > 0 || unclearQuestions.length > 0) {
+        setIsLoading(false);
+        setPendingRuleBundle({ mode: 'initial', rules, unclearQuestions });
+        return;
+      }
+
+      await runAiSchedulingWithRules([]);
+    } catch {
+      const local = extractUserRulesDeterministic(descTexts);
+      if (local.rules.length > 0 || local.unclearQuestions.length > 0) {
+        setIsLoading(false);
+        setPendingRuleBundle({ mode: 'initial', ...local });
+        return;
+      }
+      await runAiSchedulingWithRules([]);
+    }
+  };
+
+  const runRefinementWithRules = async (rulesToEnforce: UserRuleSpec[]) => {
     if (!refinementText.trim()) return;
     setIsRefining(true);
     setErrorMsg('');
@@ -292,6 +378,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       const todayId = getTodayDayId();
       const payload = {
         currentDayId: todayId,
+        confirmedRules: rulesToEnforce,
         activities: activities.map((a) => ({
           title: a.title,
           frequency: a.frequency,
@@ -341,9 +428,17 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
 
       const data = await res.json();
       const unplaced = Array.isArray(data.unplacedActivities) ? data.unplacedActivities : [];
-      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0) {
-        setProposedActivities(data.scheduledActivities || []);
+      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0 || data.ruleReport) {
+        const verified = validateZeroRuleViolations(data.scheduledActivities || [], rulesToEnforce, {
+          defaultAnchorDateKey: weekDays[0]?.dateKey,
+        });
+        setConfirmedRules(rulesToEnforce);
+        setProposedActivities(verified.acceptedTasks);
         setUnplacedActivities(unplaced);
+        setRuleSummaryLine(data.ruleReport?.summaryLine || verified.summaryLine || '');
+        setUnfollowableWarnings(
+          data.ruleReport?.unfollowableInstructions || verified.unfollowableInstructions || []
+        );
         setAiReasoning(
           data.reasoning ||
             'Adjusted weekly plan incorporating your requested modifications.'
@@ -358,6 +453,91 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       setErrorMsg('Could not apply adjustments. Please try again.');
     } finally {
       setIsRefining(false);
+    }
+  };
+
+  // User requested plan refinement with changes text box
+  const handleRefineSchedule = async () => {
+    if (!refinementText.trim()) return;
+    setIsRefining(true);
+    setErrorMsg('');
+
+    try {
+      const res = await fetch('/api/gemini/extract-user-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          texts: [refinementText.trim()],
+          referenceDateKey: formatDateKey(getRealToday()),
+        }),
+      });
+      const extracted = await res.json();
+      const newRules: UserRuleSpec[] = Array.isArray(extracted.rules) ? extracted.rules : [];
+      const unclearQuestions: UnclearInstructionItem[] = Array.isArray(extracted.unclearQuestions)
+        ? extracted.unclearQuestions
+        : [];
+
+      if (newRules.length > 0 || unclearQuestions.length > 0) {
+        setIsRefining(false);
+        setPendingRuleBundle({
+          mode: 'refine',
+          rules: [...confirmedRules, ...newRules],
+          unclearQuestions,
+        });
+        return;
+      }
+
+      await runRefinementWithRules(confirmedRules);
+    } catch {
+      const local = extractUserRulesDeterministic(refinementText.trim());
+      if (local.rules.length > 0 || local.unclearQuestions.length > 0) {
+        setIsRefining(false);
+        setPendingRuleBundle({
+          mode: 'refine',
+          rules: [...confirmedRules, ...local.rules],
+          unclearQuestions: local.unclearQuestions,
+        });
+        return;
+      }
+      await runRefinementWithRules(confirmedRules);
+    }
+  };
+
+  const handleConfirmPendingRules = async (
+    userConfirmedRules: UserRuleSpec[],
+    clarificationAnswers: Record<string, string>
+  ) => {
+    const mode = pendingRuleBundle?.mode || 'initial';
+    let finalRules = [...userConfirmedRules];
+    const extraTexts = Object.values(clarificationAnswers)
+      .map((v) => v.trim())
+      .filter(Boolean);
+
+    if (extraTexts.length > 0) {
+      try {
+        const res = await fetch('/api/gemini/extract-user-rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            texts: extraTexts,
+            referenceDateKey: formatDateKey(getRealToday()),
+          }),
+        });
+        const extraExtracted = await res.json();
+        if (Array.isArray(extraExtracted.rules)) {
+          finalRules = [...finalRules, ...extraExtracted.rules];
+        }
+      } catch {
+        const localExtra = extractUserRulesDeterministic(extraTexts);
+        finalRules = [...finalRules, ...localExtra.rules];
+      }
+    }
+
+    setPendingRuleBundle(null);
+    if (mode === 'refine') {
+      await runRefinementWithRules(finalRules);
+    } else {
+      await runAiSchedulingWithRules(finalRules);
     }
   };
 
@@ -408,7 +588,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   };
 
   const handleAcceptSchedule = () => {
-    const formattedNewActivities: Task[] = proposedActivities.map((act) => {
+    const rawNewActivities: Task[] = proposedActivities.map((act) => {
       const matchingCfg = activities.find(
         (a) => a.title.trim().toLowerCase() === (act.title || '').trim().toLowerCase()
       );
@@ -422,6 +602,8 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
         endTime: act.endTime,
         duration: act.duration,
         repeat: act.repeat || matchingCfg?.repeat || 'weekly',
+        recurrenceEndDate: act.recurrenceEndDate,
+        excludedDates: act.excludedDates,
         category: act.category || 'Focus',
         completed: false,
         status: 'todo' as const,
@@ -430,7 +612,11 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       };
     });
 
-    onAddBatchActivities(formattedNewActivities);
+    const verified = validateZeroRuleViolations(rawNewActivities, confirmedRules, {
+      defaultAnchorDateKey: weekDays[0]?.dateKey,
+    });
+
+    onAddBatchActivities(verified.acceptedTasks, verified.summaryLine || ruleSummaryLine);
     zenAudio.playChime();
     onClose();
   };
@@ -1049,6 +1235,22 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                 </div>
               </div>
 
+              {ruleSummaryLine && (
+                <div className="p-3 rounded-xl bg-[#006b5e]/10 border border-[#006b5e]/25 flex items-center gap-2 text-xs font-semibold text-[#006b5e] dark:text-[#8df1de]">
+                  <span className="material-symbols-outlined text-[16px] shrink-0">rule</span>
+                  <span>{ruleSummaryLine}</span>
+                </div>
+              )}
+
+              {unfollowableWarnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col gap-1 text-xs text-amber-900 dark:text-amber-200">
+                  <span className="font-bold">Some user rules could not be applied:</span>
+                  {unfollowableWarnings.map((w, idx) => (
+                    <span key={idx}>• {w.ruleSummary}: {w.reason}</span>
+                  ))}
+                </div>
+              )}
+
               {/* Unplaced Activities Warning + 3 Closest Alternatives */}
               {unplacedActivities.length > 0 && (
                 <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col gap-3">
@@ -1651,6 +1853,20 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
           )}
         </div>
       </div>
+
+      <RuleConfirmationModal
+        isOpen={Boolean(pendingRuleBundle)}
+        rules={pendingRuleBundle?.rules || []}
+        unclearQuestions={pendingRuleBundle?.unclearQuestions || []}
+        confirmLabel={
+          pendingRuleBundle?.mode === 'refine'
+            ? 'Confirm Rules & Refine'
+            : 'Confirm Rules & Arrange'
+        }
+        isSubmitting={isLoading || isRefining}
+        onConfirm={handleConfirmPendingRules}
+        onCancel={() => setPendingRuleBundle(null)}
+      />
     </div>
   );
 };

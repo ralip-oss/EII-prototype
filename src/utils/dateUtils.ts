@@ -1,4 +1,10 @@
 import { DayId, Task } from '../types';
+import {
+  UserRuleSpec,
+  extractUserRulesDeterministic,
+  isDayAndTimeAllowedByRules,
+  resolveNearestUpcomingDate,
+} from './userRules';
 
 export interface CalendarDay {
   date: Date;
@@ -499,24 +505,9 @@ export function parseRecurrenceSpec(notes?: string, anchorDateKey?: string): Par
     if (monthUntil) {
       const targetMonth = MONTH_LOOKUP[monthUntil[1]];
       const anchor = anchorDateKey ? parseDateKey(anchorDateKey) : getRealToday();
-      let targetYear = monthUntil[3] ? parseInt(monthUntil[3], 10) : anchor.getFullYear();
-
-      // If no explicit year and target month is earlier in the year than anchor month, assume next year
-      if (!monthUntil[3] && targetMonth < anchor.getMonth()) {
-        targetYear += 1;
-      }
-
-      if (monthUntil[2]) {
-        const dayNum = Math.min(
-          parseInt(monthUntil[2], 10),
-          new Date(targetYear, targetMonth + 1, 0).getDate()
-        );
-        spec.untilDateKey = formatDateKey(new Date(targetYear, targetMonth, dayNum));
-      } else {
-        // End of that named month (e.g. "until December" -> Dec 31)
-        const lastDayOfMonth = new Date(targetYear, targetMonth + 1, 0);
-        spec.untilDateKey = formatDateKey(lastDayOfMonth);
-      }
+      const dayNum = monthUntil[2] ? parseInt(monthUntil[2], 10) : undefined;
+      const explicitYear = monthUntil[3] ? parseInt(monthUntil[3], 10) : undefined;
+      spec.untilDateKey = resolveNearestUpcomingDate(targetMonth, dayNum, explicitYear, anchor);
     }
   }
 
@@ -563,6 +554,14 @@ export function isTaskScheduledForDay(
 
   if (repeatMode === 'once') {
     return task.dateKey ? task.dateKey === day.dateKey : task.dayId === day.dayId;
+  }
+
+  // Parse natural-language rules from notes via the shared userRules module
+  const noteRules = task.notes
+    ? extractUserRulesDeterministic(task.notes, { targetHint: task.title?.toLowerCase() }).rules
+    : [];
+  if (noteRules.length > 0 && !isDayAndTimeAllowedByRules(task, day, noteRules)) {
+    return false;
   }
 
   // Parse natural-language bounds from notes ("for 4 weeks", "until December", "only this week", "every other week")
@@ -744,8 +743,34 @@ export function findNextFreeSlots(
   durationMinutes: number,
   afterMinutes: number = 7 * 60,
   count: number = 3,
-  ignoreTaskIds: string[] = []
+  ignoreTaskIds: string[] = [],
+  ruleConstraints?: {
+    task?: Task;
+    day?: { dayId: DayId; dateKey: string };
+    extraRules?: UserRuleSpec[];
+  }
 ): FreeSlotOption[] {
+  const activeTaskRules: UserRuleSpec[] = [];
+  if (ruleConstraints?.extraRules) {
+    activeTaskRules.push(...ruleConstraints.extraRules);
+  }
+  if (ruleConstraints?.task?.notes) {
+    activeTaskRules.push(
+      ...extractUserRulesDeterministic(ruleConstraints.task.notes, {
+        targetHint: ruleConstraints.task.title?.toLowerCase(),
+      }).rules
+    );
+  }
+
+  if (
+    ruleConstraints?.task &&
+    ruleConstraints?.day &&
+    activeTaskRules.length > 0 &&
+    !isDayAndTimeAllowedByRules(ruleConstraints.task, ruleConstraints.day, activeTaskRules)
+  ) {
+    return [];
+  }
+
   const intervals = dayOccurrences
     .filter((t) => !ignoreTaskIds.includes(t.id))
     .map((t) => getTaskIntervalMinutes(t));
@@ -769,6 +794,17 @@ export function findNextFreeSlots(
 
   for (const s of candidateStarts) {
     const e = s + durationMinutes;
+    if (
+      ruleConstraints?.task &&
+      ruleConstraints?.day &&
+      activeTaskRules.length > 0 &&
+      !isDayAndTimeAllowedByRules(ruleConstraints.task, ruleConstraints.day, activeTaskRules, {
+        start: s,
+        end: e,
+      })
+    ) {
+      continue;
+    }
     const conflicts = intervals.some((iv) => doTimeIntervalsOverlap(s, e, iv.start, iv.end));
     if (!conflicts) {
       const tStr = minutesToTime(s);

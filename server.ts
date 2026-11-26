@@ -3,6 +3,15 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
+import {
+  MANDATORY_USER_PRIORITY_INSTRUCTION,
+  UserRuleSpec,
+  extractUserRulesDeterministic,
+  formatLocalDateKey,
+  mergeAndNormalizeExtractedRules,
+  ruleAppliesToActivity,
+  validateZeroRuleViolations,
+} from './src/utils/userRules';
 
 dotenv.config();
 
@@ -21,6 +30,19 @@ const ai = new GoogleGenAI({
     },
   },
 });
+
+function buildGeminiConfig(modelName: string, config: Record<string, any>): Record<string, any> {
+  const next = { ...config };
+  const existingSys = typeof next.systemInstruction === 'string' ? next.systemInstruction.trim() : '';
+  next.systemInstruction = existingSys
+    ? `${MANDATORY_USER_PRIORITY_INSTRUCTION}\n\n${existingSys}`
+    : MANDATORY_USER_PRIORITY_INSTRUCTION;
+  // Never pass temperature to Gemini 4 models (API guideline)
+  if (modelName.startsWith('gemini-4') && 'temperature' in next) {
+    delete next.temperature;
+  }
+  return next;
+}
 
 interface BatchActivityRequest {
   title: string;
@@ -78,11 +100,12 @@ function validateScheduleInCode(
   proposed: any[],
   existing: ExistingActivitySummary[],
   eligibleDayIds: string[],
-  activities: BatchActivityRequest[]
+  activities: BatchActivityRequest[],
+  confirmedRules: UserRuleSpec[] = []
 ): ScheduleValidationResult {
   const errors: string[] = [];
 
-  if (!Array.isArray(proposed) || proposed.length === 0) {
+  if (!Array.isArray(proposed)) {
     return { valid: false, errors: ['Empty schedule produced.'] };
   }
 
@@ -114,6 +137,16 @@ function validateScheduleInCode(
         if (pStart < minM || pEnd > maxM) {
           errors.push(`"${p.title}" (${p.time}-${p.endTime}) outside custom window ${reqAct.earliestHour}-${reqAct.latestHour}.`);
         }
+      }
+    }
+
+    // Check against extracted/confirmed user rules in code
+    if (confirmedRules.length > 0) {
+      const ruleCheck = validateZeroRuleViolations([p], confirmedRules);
+      if (ruleCheck.removedItems.length > 0) {
+        errors.push(
+          `"${p.title}" violates user rule: ${ruleCheck.removedItems[0].reason}`
+        );
       }
     }
 
@@ -154,6 +187,143 @@ function validateScheduleInCode(
   return { valid: errors.length === 0, errors };
 }
 
+// Step 2 Shared Endpoint: Extract structured user rules before AI acts (temperature 0.1 + JSON Schema)
+app.post('/api/gemini/extract-user-rules', async (req, res) => {
+  try {
+    const {
+      texts = [],
+      contextTitle,
+      referenceDateKey,
+    }: {
+      texts?: string[] | string;
+      contextTitle?: string;
+      referenceDateKey?: string;
+    } = req.body || {};
+
+    const textList = (Array.isArray(texts) ? texts : [texts])
+      .map((t) => String(t || '').trim())
+      .filter(Boolean);
+
+    if (textList.length === 0) {
+      return res.json({ rules: [], unclearQuestions: [] });
+    }
+
+    const refDate = referenceDateKey
+      ? new Date(`${referenceDateKey}T00:00:00`)
+      : new Date();
+    const todayIso = formatLocalDateKey(refDate);
+
+    // Deterministic baseline extraction first (zero network latency, guaranteed coverage)
+    const deterministicBundle = extractUserRulesDeterministic(textList, {
+      targetHint: contextTitle,
+      refDate,
+    });
+
+    let aiBundle: any = null;
+    const EXTRACTION_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
+
+    const extractionSchema = {
+      type: Type.OBJECT,
+      properties: {
+        rules: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              sourceText: { type: Type.STRING },
+              targetActivity: { type: Type.STRING },
+              startDate: { type: Type.STRING },
+              endDate: { type: Type.STRING },
+              includedDays: { type: Type.ARRAY, items: { type: Type.STRING } },
+              excludedDays: { type: Type.ARRAY, items: { type: Type.STRING } },
+              excludedDates: { type: Type.ARRAY, items: { type: Type.STRING } },
+              activitiesToSkip: { type: Type.ARRAY, items: { type: Type.STRING } },
+              timeLimits: {
+                type: Type.OBJECT,
+                properties: {
+                  earliestStart: { type: Type.STRING },
+                  latestEnd: { type: Type.STRING },
+                },
+              },
+              repeatPattern: {
+                type: Type.OBJECT,
+                properties: {
+                  frequency: { type: Type.STRING },
+                  intervalWeeks: { type: Type.NUMBER },
+                  maxWeeks: { type: Type.NUMBER },
+                  onlyThisWeek: { type: Type.BOOLEAN },
+                },
+              },
+              otherConstraints: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+          },
+        },
+        unclearQuestions: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              phrase: { type: Type.STRING },
+              question: { type: Type.STRING },
+            },
+          },
+        },
+      },
+      required: ['rules', 'unclearQuestions'],
+    };
+
+    const extractionPrompt = `Read all user-provided text and extract EVERY explicit scheduling rule into structured JSON.
+Reference date (today): ${todayIso}.
+${contextTitle ? `Context scope: "${contextTitle}"` : ''}
+
+INSTRUCTIONS:
+1. Extract exact fields:
+   - targetActivity: activity name/group (use "all" for global rules, "classes" for class/course rules, or specific name like "gym"). Do NOT duplicate a global "all" rule onto individual activity names.
+   - startDate: YYYY-MM-DD (inclusive). If year is missing (e.g. "December 15"), ALWAYS pick the nearest upcoming date on or after ${todayIso} and NEVER mark it unclear.
+   - endDate: YYYY-MM-DD (inclusive). Example: "my classes finish on December 15" -> endDate = nearest upcoming Dec 15 (inclusive), targetActivity = "classes".
+   - includedDays: array of 'mon','tue','wed','thu','fri','sat','sun' (e.g. "gym only on Tuesdays and Thursdays" -> ["tue","thu"]).
+   - excludedDays: array of 'mon'..'sun'.
+   - excludedDates: array of YYYY-MM-DD dates to skip.
+   - activitiesToSkip: array of activity names to exclude/omit.
+   - timeLimits: { earliestStart?: "HH:MM", latestEnd?: "HH:MM" } (e.g. "nothing before 10:00" -> earliestStart: "10:00" ONLY; do NOT set latestEnd).
+   - repeatPattern: { frequency?: "once"|"weekly"|"monthly"|"yearly", intervalWeeks?: number, maxWeeks?: number, onlyThisWeek?: boolean }.
+   - otherConstraints: any explicit rule that doesn't fit above.
+2. unclearQuestions:
+   - Only add a question when an instruction is genuinely vague/ambiguous (e.g., "finish sometime next month", "maybe mornings or afternoons", "03/04" ambiguous numeric slash date) or self-contradictory.
+   - Do NOT ask which year when a month+day is given (use nearest upcoming date >= ${todayIso}).
+   - Do NOT ask for unstated start/end dates on recurring/day/time rules like "gym only on Tuesdays and Thursdays" or "nothing before 10:00".
+
+USER TEXTS:
+${textList.map((t, i) => `${i + 1}. "${t}"`).join('\n')}`;
+
+    if (process.env.GEMINI_API_KEY) {
+      for (const modelName of EXTRACTION_MODELS) {
+        try {
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: extractionPrompt,
+            config: buildGeminiConfig(modelName, {
+              temperature: 0.1,
+              responseMimeType: 'application/json',
+              responseSchema: extractionSchema,
+            }),
+          });
+          aiBundle = JSON.parse(response.text || '{}');
+          break;
+        } catch (err: any) {
+          console.warn(`[Rule Extraction] ${modelName} failed (${err?.message || err}). Retrying...`);
+        }
+      }
+    }
+
+    const merged = mergeAndNormalizeExtractedRules(aiBundle, deterministicBundle);
+    return res.json(merged);
+  } catch (error: any) {
+    console.error('Error extracting user rules:', error);
+    return res.status(500).json({ error: 'Failed to extract user rules' });
+  }
+});
+
 // AI Endpoint to smartly arrange multiple activities
 app.post('/api/gemini/schedule-activities', async (req, res) => {
   try {
@@ -164,6 +334,7 @@ app.post('/api/gemini/schedule-activities', async (req, res) => {
       refinementFeedback,
       previousProposal,
       currentDayId,
+      confirmedRules,
     }: {
       activities: BatchActivityRequest[];
       existingActivities: ExistingActivitySummary[];
@@ -171,11 +342,22 @@ app.post('/api/gemini/schedule-activities', async (req, res) => {
       refinementFeedback?: string;
       previousProposal?: any[];
       currentDayId?: string;
+      confirmedRules?: UserRuleSpec[];
     } = req.body;
 
     if (!activities || !Array.isArray(activities) || activities.length === 0) {
       return res.status(400).json({ error: 'No activities provided' });
     }
+
+    // Build active user rules (prefer confirmedRules from UI, else extract deterministically)
+    const fallbackTexts = [
+      ...activities.map((a) => (a.description ? `${a.title}: ${a.description}` : '')).filter(Boolean),
+      refinementFeedback || '',
+    ].filter(Boolean);
+    const activeRules: UserRuleSpec[] =
+      Array.isArray(confirmedRules) && confirmedRules.length > 0
+        ? confirmedRules.filter((r) => r.enabled !== false)
+        : extractUserRulesDeterministic(fallbackTexts).rules;
 
     // Determine eligible days for scheduling: ONLY current day and subsequent days
     let eligibleDayIds = ALL_DAY_IDS;
@@ -186,15 +368,24 @@ app.post('/api/gemini/schedule-activities', async (req, res) => {
       pastDayIds = ALL_DAY_IDS.slice(0, todayIdx);
     }
 
-    const systemPrompt = `You are an elite, calm weekly scheduling architect.
-Your job is to place requested activities into free time slots across the week while strictly protecting LOCKED blocks and existing activities.
+    const systemPrompt = `${MANDATORY_USER_PRIORITY_INSTRUCTION}
 
+You are an elite, calm weekly scheduling architect.
+Your job is to place requested activities into free time slots across the week while strictly obeying EVERY user rule and protecting LOCKED blocks.
+
+PRIORITY ORDER:
+1. User instructions & confirmed rules (HIGHEST PRIORITY)
+2. App scheduling rules 1-7
+3. Uploaded/existing items
+4. AI assumptions
+
+${activeRules.length > 0 ? `CONFIRMED USER RULES (MUST NEVER BE VIOLATED):\n${activeRules.map((r, i) => `${i + 1}. ${r.summary}`).join('\n')}\n` : ''}
 STRICT PRIORITY RULES (FOLLOW IN ORDER 1 THROUGH 7):
 0. ELIGIBLE DAYS:
    - Today is ${currentDayId || 'today'}. Place new activities ONLY on ${eligibleDayIds.join(', ')}. Never place on past days (${pastDayIds.join(', ') || 'none'}).
    - Treat ALL LOCKED existing activities ("locked": true) as IMMOVABLE FIXED BLOCKS. Never overlap, move, resize, or remove them.
-1. RULE 1 (RESPECT USER DAY, TIME, DURATION):
-   - Honor any day, specific time, duration (including <30m like 10m/15m/20m), or earliestHour/latestHour window given in the activity or its description.
+1. RULE 1 (RESPECT USER DAY, TIME, DURATION & LIMITS):
+   - Honor any day, specific time, duration (including <30m like 10m/15m/20m), earliestHour/latestHour, start/end dates, excluded days/dates, or skip requests given by the user.
    - Afternoon preference MUST start at or after 12:00. Morning MUST finish by 12:00.
 2. RULE 2 (SINGLE CONTIGUOUS BLOCK):
    - Keep each activity session in one continuous block. Split a session only when no single free slot fits it.
@@ -205,7 +396,7 @@ STRICT PRIORITY RULES (FOLLOW IN ORDER 1 THROUGH 7):
 5. RULE 5 (SPREAD THE LOAD):
    - Distribute activities evenly across eligible days. Avoid overloaded days next to completely empty days.
 6. RULE 6 (DEMANDING ACTIVITIES IN PREFERRED HOURS):
-   - Place demanding cognitive/physical activities (study, deep work, coding, math, research, workouts without explicit time) in mornings (08:00–12:00) by default when user picked "anytime".
+   - Place demanding cognitive/physical activities (study, deep work, coding, math, research, workouts without explicit time) in mornings (08:00–12:00) by default when user picked "anytime" — UNLESS a user time-limit rule forbids it.
 7. RULE 7 (PROTECT MEALS, SLEEP & TRAVEL):
    - Keep sleep (00:00–07:00 and 23:00–24:00), meals (12:00–13:00 lunch, 19:00–20:00 dinner), and 15m travel buffer around locked blocks free unless user explicitly requested those hours.
 8. ZERO OVERLAPS & CLEAN JSON:
@@ -216,6 +407,7 @@ STRICT PRIORITY RULES (FOLLOW IN ORDER 1 THROUGH 7):
 REQUESTED ACTIVITIES:
 ${JSON.stringify(activities, null, 2)}
 
+${activeRules.length > 0 ? `CONFIRMED USER RULES (STRUCTURED):\n${JSON.stringify(activeRules, null, 2)}\n` : ''}
 TODAY: ${currentDayId || 'N/A'}
 ELIGIBLE DAYS THIS WEEK: ${JSON.stringify(eligibleDayIds)}
 WEEK CALENDAR DAYS:
@@ -230,7 +422,7 @@ USER REFINEMENT FEEDBACK:
 "${refinementFeedback}"
 PREVIOUS PROPOSAL:
 ${JSON.stringify(previousProposal || [], null, 2)}
-Apply requested changes while obeying all Rules 1–7 and zero overlaps.`
+Apply requested changes while obeying all user rules, Rules 1–7, and zero overlaps.`
     : ''
 }`;
 
@@ -302,11 +494,11 @@ Apply requested changes while obeying all Rules 1–7 and zero overlaps.`
             const response = await ai.models.generateContent({
               model: modelName,
               contents: attemptPrompt,
-              config: {
+              config: buildGeminiConfig(modelName, {
                 systemInstruction: systemPrompt,
                 responseMimeType: 'application/json',
                 responseSchema,
-              },
+              }),
             });
 
             const parsed = JSON.parse(response.text || '{}');
@@ -317,7 +509,8 @@ Apply requested changes while obeying all Rules 1–7 and zero overlaps.`
               candidateList,
               existingActivities || [],
               eligibleDayIds,
-              activities
+              activities,
+              activeRules
             );
 
             if (validation.valid) {
@@ -339,9 +532,9 @@ Apply requested changes while obeying all Rules 1–7 and zero overlaps.`
               );
               attemptPrompt = `${baseUserPrompt}
 
-PREVIOUS ATTEMPT HAD OVERLAPS / CONSTRAINT ERRORS:
+PREVIOUS ATTEMPT HAD OVERLAPS / USER RULE VIOLATIONS:
 ${validation.errors.join('\n')}
-You MUST re-run placement and fix EVERY overlap and constraint error cleanly. Never place inside any existing or locked activity.`;
+You MUST re-run placement and fix EVERY overlap and rule violation cleanly. Never place inside any existing or locked activity or outside user limits.`;
             }
           }
 
@@ -359,7 +552,8 @@ You MUST re-run placement and fix EVERY overlap and constraint error cleanly. Ne
       activities,
       existingActivities || [],
       weekDays || [],
-      currentDayId
+      currentDayId,
+      activeRules
     );
 
     // Final safety gate: validate AI result one more time; if invalid or empty, use guaranteed-valid smart algorithmic placement
@@ -367,7 +561,8 @@ You MUST re-run placement and fix EVERY overlap and constraint error cleanly. Ne
       scheduledResults,
       existingActivities || [],
       eligibleDayIds,
-      activities
+      activities,
+      activeRules
     );
 
     if (!finalCheck.valid || (scheduledResults.length === 0 && algoPlan.scheduledActivities.length > 0)) {
@@ -415,12 +610,39 @@ You MUST re-run placement and fix EVERY overlap and constraint error cleanly. Ne
       }
     }
 
+    // Step 6 & 7: Final deterministic enforcement + zero-violation check on all scheduled items
+    const ruleVerification = validateZeroRuleViolations(
+      scheduledResults.map((item: any, idx: number) => ({
+        id: item.id || `batch-prop-${idx}`,
+        title: item.title,
+        dayId: item.dayId,
+        dateKey: item.dateKey || weekDays.find((w) => w.dayId === item.dayId)?.dateKey,
+        time: item.time,
+        endTime: item.endTime,
+        duration: item.duration,
+        repeat: item.repeat || 'weekly',
+        category: item.category || 'Focus',
+        notes: item.notes,
+        completed: false,
+        status: 'todo',
+      })),
+      activeRules,
+      { defaultAnchorDateKey: weekDays[0]?.dateKey }
+    );
+
     return res.json({
       success: true,
       reasoning,
       modelUsed: successfulModel || 'smart-slot-architect',
-      scheduledActivities: scheduledResults,
+      scheduledActivities: ruleVerification.acceptedTasks,
       unplacedActivities,
+      ruleReport: {
+        removedCount: ruleVerification.removedCount,
+        cappedRecurringCount: ruleVerification.cappedRecurringCount,
+        appliedRuleCount: ruleVerification.appliedRuleCount,
+        unfollowableInstructions: ruleVerification.unfollowableInstructions,
+        summaryLine: ruleVerification.summaryLine,
+      },
     });
   } catch (error: any) {
     console.error('Error scheduling activities:', error);
@@ -440,58 +662,69 @@ app.post('/api/gemini/parse-schedule-image', async (req, res) => {
       userDescription = '',
       weekDays = [],
       currentDayId,
+      confirmedRules,
     }: {
       imageBase64: string;
       mimeType?: string;
       userDescription?: string;
       weekDays?: WeekDaySummary[];
       currentDayId?: string;
+      confirmedRules?: UserRuleSpec[];
     } = req.body;
 
     if (!imageBase64) {
       return res.status(400).json({ error: 'No image data provided' });
     }
 
+    // Active user rules (highest priority over uploaded image content)
+    const activeRules: UserRuleSpec[] =
+      Array.isArray(confirmedRules) && confirmedRules.length > 0
+        ? confirmedRules.filter((r) => r.enabled !== false)
+        : userDescription.trim()
+        ? extractUserRulesDeterministic(userDescription.trim()).rules
+        : [];
+
     // Clean base64 string
     const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
 
-    const ocrPrompt = `You are an expert schedule extraction AI. Analyze this image of a schedule, timetable, syllabus, or calendar carefully and extract EVERY SINGLE scheduled event, class, meeting, study block, or activity present in the image.
+    const ocrPrompt = `You are an expert schedule extraction AI. Analyze this image of a schedule, timetable, syllabus, or calendar carefully and extract scheduled events matching EVERY user rule below.
 
-${userDescription ? `USER PROVIDED CONTEXT & INSTRUCTIONS:
+${userDescription ? `USER PROVIDED DESCRIPTION & INSTRUCTIONS (HIGHEST PRIORITY):
 "${userDescription}"
-Carefully use this context to identify activities, verify days, or match course titles.` : ''}
+Follow every constraint literally. If the image conflicts with the user's description (for example, image lists classes through January while user says classes finish on December 15), follow the user and omit/cap items outside user limits.` : ''}
+
+${activeRules.length > 0 ? `CONFIRMED STRUCTURED USER RULES (MUST ENFORCE STRICTLY):
+${activeRules.map((r, i) => `${i + 1}. ${r.summary}`).join('\n')}` : ''}
 
 CRITICAL RULES:
-1. EXTRACT ALL ACTIVITIES:
+1. EXTRACT ALL VALID ACTIVITIES:
    - Carefully inspect every column, row, table cell, or event block in the image.
-   - If there are multiple activities (e.g. 7 or more), extract ALL of them! DO NOT stop after finding just one.
+   - Extract all valid activities (e.g. 7 or more) unless excluded/skipped or outside dates stated by the user.
 2. NO HALLUCINATIONS:
-   - Extract only what is visibly present in the image (or described by the user).
-   - DO NOT invent, guess, or add fake placeholder activities.
-3. DAYS OF THE WEEK:
-   - Check headers for day names in English (Mon, Tue, Wed, Thu, Fri, Sat, Sun) or Portuguese/Spanish (Seg, Ter, Qua, Qui, Sex, Sáb, Dom).
+   - Extract only what is visibly present in the image (or explicitly specified by the user).
+   - DO NOT invent, guess, or add fake placeholder activities or dates outside user limits.
+3. DAYS OF THE WEEK & DATES:
+   - Check headers for day names in English (Mon..Sun) or Portuguese/Spanish (Seg..Dom).
    - Map strictly to: 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'.
+   - If the image shows an explicit calendar date for an entry (e.g. "2027-01-12" or "Jan 12"), include "dateKey" as "YYYY-MM-DD".
 4. TIMES & DURATIONS:
    - Extract 24-hour start time "HH:MM" (e.g. "09:00", "13:30", "15:00") and end time "HH:MM" (e.g. "10:30", "15:00", "16:30").
    - If duration is not written, compute it from start and end times (e.g. "1h", "45m", "1h 30m").
 
 For each activity found:
-- title: concise title/name of the activity (e.g. "Calculus", "Physics Lab", "English Literature")
+- title: concise title/name of the activity
 - dayId: day of the week ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+- dateKey: optional explicit YYYY-MM-DD date if printed on the image
 - time: start time formatted strictly as 24-hour "HH:MM"
 - endTime: end time formatted strictly as 24-hour "HH:MM"
 - duration: duration string (e.g. "1h", "45m", "1h 30m", "15m")
 - repeat: repetition frequency ('once', 'weekly', 'monthly', or 'yearly'). Default to 'weekly' for recurring timetable entries.
-- locked: boolean (true if it's a fixed rigid class/work shift that shouldn't be moved, false otherwise)
+- locked: boolean (true if fixed class/work shift, false otherwise)
 - category: Inferred category ('Focus', 'Work', 'Health', 'Personal', 'Class', 'Errands')
 - notes: room number, professor, location, or details visible in the image
 
 Return clean JSON matching the schema.`;
 
-    // Multi-model fallback cascade for vision:
-    // 1. 'gemini-3.8-flash' (primary)
-    // 2. 'gemini-3.1-flash-lite' (high throughput, handles demand spikes)
-    // 3. 'gemini-flash-latest' (stable latest flash)
     const VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
     let extractedActivities: any[] = [];
     let scheduleTitle = 'Extracted Weekly Schedule';
@@ -518,7 +751,7 @@ Return clean JSON matching the schema.`;
                 ],
               },
             ],
-            config: {
+            config: buildGeminiConfig(modelName, {
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -531,6 +764,7 @@ Return clean JSON matching the schema.`;
                       properties: {
                         title: { type: Type.STRING },
                         dayId: { type: Type.STRING },
+                        dateKey: { type: Type.STRING },
                         time: { type: Type.STRING },
                         endTime: { type: Type.STRING },
                         duration: { type: Type.STRING },
@@ -545,12 +779,11 @@ Return clean JSON matching the schema.`;
                 },
                 required: ['extractedActivities'],
               },
-            },
+            }),
           });
 
           const parsed = JSON.parse(response.text || '{}');
           if (parsed.extractedActivities && Array.isArray(parsed.extractedActivities)) {
-            // Normalize dayId across English and Portuguese/Spanish abbreviations
             const normalizeDay = (val: string): string => {
               if (!val) return currentDayId || 'mon';
               const s = val.toLowerCase().trim();
@@ -567,11 +800,15 @@ Return clean JSON matching the schema.`;
             extractedActivities = parsed.extractedActivities.map((act: any, idx: number) => {
               const normalizedDayId = normalizeDay(act.dayId);
               const matchedDay = weekDays.find((w: any) => w.dayId === normalizedDayId);
+              const explicitIso =
+                typeof act.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(act.dateKey.trim())
+                  ? act.dateKey.trim()
+                  : undefined;
               return {
                 id: `ocr-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 6)}`,
                 title: act.title || 'Scheduled Activity',
                 dayId: normalizedDayId,
-                dateKey: matchedDay?.dateKey,
+                dateKey: explicitIso || matchedDay?.dateKey,
                 time: act.time || '09:00',
                 endTime: act.endTime || '10:00',
                 duration: act.duration || '1h',
@@ -579,6 +816,7 @@ Return clean JSON matching the schema.`;
                 locked: Boolean(act.locked),
                 category: act.category || 'Focus',
                 notes: act.notes || '',
+                isUploadedSchedule: true,
                 completed: false,
                 status: 'todo',
               };
@@ -587,7 +825,7 @@ Return clean JSON matching the schema.`;
             if (parsed.scheduleTitle) scheduleTitle = parsed.scheduleTitle;
             successfulModel = modelName;
             console.log(`[Schedule OCR] Succeeded with model: ${modelName} (${extractedActivities.length} activities extracted)`);
-            break; // Succeeded! Stop trying further models
+            break;
           }
         } catch (err: any) {
           lastError = err;
@@ -596,7 +834,6 @@ Return clean JSON matching the schema.`;
       }
     }
 
-    // Do NOT return hardcoded fake dummy tasks. If no activities found, return a clear message
     if (extractedActivities.length === 0) {
       const isDemandError =
         lastError?.message?.includes('demand') ||
@@ -613,11 +850,24 @@ Return clean JSON matching the schema.`;
       });
     }
 
+    // Step 6 & 7: Enforce all confirmed user rules in code + zero-violation validation pass
+    const ruleEnforcement = validateZeroRuleViolations(extractedActivities, activeRules, {
+      treatAllAsClassSchedule: true,
+      defaultAnchorDateKey: weekDays[0]?.dateKey,
+    });
+
     return res.json({
       success: true,
       scheduleTitle,
       modelUsed: successfulModel,
-      activities: extractedActivities,
+      activities: ruleEnforcement.acceptedTasks,
+      ruleReport: {
+        removedCount: ruleEnforcement.removedCount,
+        cappedRecurringCount: ruleEnforcement.cappedRecurringCount,
+        appliedRuleCount: ruleEnforcement.appliedRuleCount,
+        unfollowableInstructions: ruleEnforcement.unfollowableInstructions,
+        summaryLine: ruleEnforcement.summaryLine,
+      },
     });
   } catch (error: any) {
     console.error('Error parsing schedule image:', error);
@@ -709,12 +959,13 @@ function parseExplicitStartTime(description?: string): number | null {
   return null;
 }
 
-// Smart Free-Slot Architect (enforces Locked blocks, Rules 1-7, 15m buffers, and 3 closest alternatives)
+// Smart Free-Slot Architect (enforces User Rules FIRST, Locked blocks, Rules 1-7, 15m buffers, and 3 closest alternatives)
 function fallbackSmartScheduler(
   activities: BatchActivityRequest[],
   existing: ExistingActivitySummary[],
   weekDays: WeekDaySummary[],
-  currentDayId?: string
+  currentDayId?: string,
+  confirmedRules: UserRuleSpec[] = []
 ): {
   scheduledActivities: any[];
   unplacedActivities: any[];
@@ -777,16 +1028,16 @@ function fallbackSmartScheduler(
     for (const b of busyList) {
       // Locked or existing activities can NEVER be overlapped
       if (startM < b.end && b.start < endM) return false;
-      // Rule 4: Leave 10-15 minute buffer around locked/existing/placed activities (even larger travel buffer for locked)
+      // Rule 4: Leave 10-15 minute buffer around locked/existing/placed activities
       if (enforceBuffer) {
-        const buf = b.locked ? BUFFER_MINS : BUFFER_MINS;
+        const buf = BUFFER_MINS;
         if (startM < b.end + buf && b.start - buf < endM) return false;
       }
     }
     return true;
   };
 
-  const computeBounds = (act: BatchActivityRequest, durMins: number) => {
+  const computeBounds = (act: BatchActivityRequest, durMins: number, matchingRules: UserRuleSpec[]) => {
     const isAfternoon =
       act.timePreference === 'afternoon' || act.timeConstraint?.toLowerCase() === 'afternoon';
     const isMorning =
@@ -820,19 +1071,55 @@ function fallbackSmartScheduler(
       allowCustomMealSleep = true;
     }
 
+    // Apply confirmed user rule time limits with HIGHEST priority
+    matchingRules.forEach((r) => {
+      if (r.timeLimits?.earliestStart) {
+        minStart = Math.max(minStart, hhmmToMinutes(r.timeLimits.earliestStart));
+        allowCustomMealSleep = true;
+      }
+      if (r.timeLimits?.latestEnd) {
+        maxEnd = Math.min(maxEnd, hhmmToMinutes(r.timeLimits.latestEnd));
+        allowCustomMealSleep = true;
+      }
+    });
+
     return { minStart, maxEnd, allowCustomMealSleep, isAfternoon, isMorning };
   };
 
   const getCandidateDaysOrdered = (
     preferredDays: string[],
-    category: string
+    category: string,
+    matchingRules: UserRuleSpec[]
   ): string[] => {
-    const pool = preferredDays.length > 0
-      ? eligibleDays.filter((d) => preferredDays.includes(d))
-      : [...eligibleDays];
-    const searchDays = pool.length > 0 ? pool : [...eligibleDays];
+    let allowedDays = [...eligibleDays];
 
-    // Rule 5 (spread load evenly) + Rule 3 (gentle affinity for matching category if day load is still balanced)
+    // Enforce user includedDays / excludedDays / startDate / endDate / excludedDates
+    matchingRules.forEach((r) => {
+      if (r.includedDays && r.includedDays.length > 0) {
+        allowedDays = allowedDays.filter((d) => r.includedDays!.includes(d as any));
+      }
+      if (r.excludedDays && r.excludedDays.length > 0) {
+        allowedDays = allowedDays.filter((d) => !r.excludedDays!.includes(d as any));
+      }
+      if (r.endDate) {
+        allowedDays = allowedDays.filter((d) => {
+          const wd = weekDays.find((w) => w.dayId === d);
+          return !wd || wd.dateKey <= r.endDate!;
+        });
+      }
+      if (r.excludedDates && r.excludedDates.length > 0) {
+        allowedDays = allowedDays.filter((d) => {
+          const wd = weekDays.find((w) => w.dayId === d);
+          return !wd || !r.excludedDates!.includes(wd.dateKey);
+        });
+      }
+    });
+
+    const pool = preferredDays.length > 0
+      ? allowedDays.filter((d) => preferredDays.includes(d))
+      : allowedDays;
+    const searchDays = pool.length > 0 ? pool : allowedDays;
+
     return searchDays.sort((a, b) => {
       const aBusy = dayBusyMap[a] || [];
       const bBusy = dayBusyMap[b] || [];
@@ -859,16 +1146,13 @@ function fallbackSmartScheduler(
       candidates.push(explicitStart);
     }
 
-    // Standard 30-min aligned starts
     for (let s = Math.max(0, Math.floor(minStart / 30) * 30); s + durMins <= maxEnd; s += 30) {
       if (s >= minStart && !candidates.includes(s)) candidates.push(s);
     }
-    // Also check 15-min offsets when fitting cleanly after 15m buffers
     for (let s = Math.max(0, minStart); s + durMins <= maxEnd; s += 15) {
       if (!candidates.includes(s)) candidates.push(s);
     }
 
-    // Rule 6: Sort candidate times putting mornings (08:00-12:00) first for demanding tasks
     candidates.sort((a, b) => {
       if (explicitStart !== null) {
         const da = Math.abs(a - explicitStart);
@@ -880,20 +1164,17 @@ function fallbackSmartScheduler(
         const bMorn = b >= 8 * 60 && b + durMins <= 12 * 60 ? 0 : 1;
         if (aMorn !== bMorn) return aMorn - bMorn;
       }
-      // Prefer aligned 30m times slightly over 15m offsets
       const aAlign = a % 30 === 0 ? 0 : 1;
       const bAlign = b % 30 === 0 ? 0 : 1;
       if (aAlign !== bAlign) return aAlign - bAlign;
       return a - b;
     });
 
-    // Pass 1: Respect 15m buffer & protected meals/sleep
     for (const s of candidates) {
       if (canPlaceOnDay(dayId, s, s + durMins, true, allowMealOrSleep)) {
         return { start: s, end: s + durMins };
       }
     }
-    // Pass 2: Try tight buffer (10m) still keeping meals/sleep protected
     for (const s of candidates) {
       const e = s + durMins;
       if (isMealOrSleepTime(s, e, allowMealOrSleep)) continue;
@@ -904,12 +1185,12 @@ function fallbackSmartScheduler(
     return null;
   };
 
-  // Helper to compute 3 closest free-slot alternatives when an activity doesn't fit cleanly
   const computeThreeClosestAlternatives = (
     act: BatchActivityRequest,
     durMins: number,
     minStart: number,
-    maxEnd: number
+    maxEnd: number,
+    allowedDays: string[]
   ) => {
     const alts: {
       dayId: string;
@@ -923,14 +1204,13 @@ function fallbackSmartScheduler(
     const desiredMid = Math.round((minStart + maxEnd) / 2);
     const rankedSlots: { dayId: string; dateKey: string; start: number; end: number; score: number }[] = [];
 
-    for (const dId of eligibleDays) {
+    for (const dId of allowedDays) {
       const matchedDay = weekDays.find((d) => d.dayId === dId) || weekDays[0];
-      for (let s = 7 * 60; s + durMins <= 22 * 60 + 30; s += 30) {
+      for (let s = Math.max(0, minStart); s + durMins <= Math.min(1440, maxEnd); s += 30) {
         const e = s + durMins;
-        // Must NEVER overlap locked or placed blocks (always leave 10m gap)
         const busyList = dayBusyMap[dId] || [];
         const collides = busyList.some((b) => s < b.end + 10 && b.start - 10 < e);
-        if (!collides && !isMealOrSleepTime(s, e, false)) {
+        if (!collides && !isMealOrSleepTime(s, e, minStart < 7 * 60 || maxEnd > 23 * 60)) {
           const mid = Math.round((s + e) / 2);
           rankedSlots.push({
             dayId: dId,
@@ -963,7 +1243,6 @@ function fallbackSmartScheduler(
     return alts;
   };
 
-  // Sort demanding / constrained activities first so they get best slots before flexible ones
   const prioritizedActivities = [...activities].sort((a, b) => {
     const aConst = a.timePreference === 'custom' || parseExplicitStartTime(a.description) !== null ? 0 : 1;
     const bConst = b.timePreference === 'custom' || parseExplicitStartTime(b.description) !== null ? 0 : 1;
@@ -974,23 +1253,43 @@ function fallbackSmartScheduler(
   });
 
   prioritizedActivities.forEach((act) => {
-    const durMins = parseDurationToMinutes(act.duration);
     const category = classifyActivityCategory(act.title, act.description);
+    const matchingRules = confirmedRules.filter((r) =>
+      ruleAppliesToActivity(r, { title: act.title, category, notes: act.description })
+    );
+
+    // Check if user rule explicitly skips this activity
+    const skippedByRule = matchingRules.some(
+      (r) =>
+        r.activitiesToSkip &&
+        r.activitiesToSkip.some((s) => {
+          const sl = s.trim().toLowerCase();
+          return sl.length >= 2 && (act.title.toLowerCase().includes(sl) || sl.includes(act.title.toLowerCase()));
+        })
+    );
+    if (skippedByRule) {
+      return;
+    }
+
+    const durMins = parseDurationToMinutes(act.duration);
     const preferMorning = act.timePreference === 'anytime' && isDemandingActivity(act.title, act.description);
     const explicitStart = parseExplicitStartTime(act.description);
     const explicitDays = parseExplicitDayPreferences(act.description);
-    const { minStart, maxEnd, allowCustomMealSleep } = computeBounds(act, durMins);
+    const { minStart, maxEnd, allowCustomMealSleep } = computeBounds(act, durMins, matchingRules);
+
+    const endRuleDate = matchingRules.reduce<string | undefined>((acc, r) => {
+      if (!r.endDate) return acc;
+      return !acc || r.endDate < acc ? r.endDate : acc;
+    }, undefined);
 
     const freq = Math.min(eligibleDays.length, Math.max(1, act.frequency || 1));
     let scheduledCount = 0;
 
     for (let repIdx = 0; repIdx < freq; repIdx++) {
-      const dayCandidates = getCandidateDaysOrdered(explicitDays, category);
+      const dayCandidates = getCandidateDaysOrdered(explicitDays, category, matchingRules);
       let placed = false;
 
-      // Rule 2: Try single contiguous block first across candidate days
       for (const dayId of dayCandidates) {
-        // Avoid doubling same activity twice on same day unless user requested > available days
         const alreadyHasTitle = dayBusyMap[dayId].some(
           (b) => b.title.trim().toLowerCase() === act.title.trim().toLowerCase()
         );
@@ -1022,6 +1321,7 @@ function fallbackSmartScheduler(
             endTime: minutesToHhmm(slot.end),
             duration: act.duration || `${durMins}m`,
             repeat: act.repeat || 'weekly',
+            recurrenceEndDate: endRuleDate,
             category,
             notes: act.description || `Scheduled session for ${act.title}`,
           });
@@ -1087,6 +1387,7 @@ function fallbackSmartScheduler(
                 endTime: minutesToHhmm(s1.end),
                 duration: `${part1Dur}m`,
                 repeat: act.repeat || 'weekly',
+                recurrenceEndDate: endRuleDate,
                 category,
                 notes: act.description || `Split session (no single ${act.duration} free slot fitted)`,
               },
@@ -1098,6 +1399,7 @@ function fallbackSmartScheduler(
                 endTime: minutesToHhmm(s2.end),
                 duration: `${part2Dur}m`,
                 repeat: act.repeat || 'weekly',
+                recurrenceEndDate: endRuleDate,
                 category,
                 notes: act.description || `Split session (no single ${act.duration} free slot fitted)`,
               }
@@ -1113,14 +1415,13 @@ function fallbackSmartScheduler(
       }
 
       if (!placed) {
-        // Could not fit this session cleanly around locked/busy blocks! Offer 3 closest alternatives.
-        const alts = computeThreeClosestAlternatives(act, durMins, minStart, maxEnd);
+        const alts = computeThreeClosestAlternatives(act, durMins, minStart, maxEnd, dayCandidates);
         unplacedActivities.push({
           title: act.title,
           reason:
             alts.length > 0
-              ? `No open free slot within your selected window with a 15-minute buffer around locked/placed blocks.`
-              : `No open free slot available across remaining days for "${act.title}" (${act.duration}).`,
+              ? `No open free slot within your selected window/rules with a 15-minute buffer around locked/placed blocks.`
+              : `No open free slot available across remaining allowed days for "${act.title}" (${act.duration}).`,
           alternatives: alts,
         });
         break;
