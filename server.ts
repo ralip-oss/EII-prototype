@@ -101,7 +101,13 @@ function validateScheduleInCode(
   existing: ExistingActivitySummary[],
   eligibleDayIds: string[],
   activities: BatchActivityRequest[],
-  confirmedRules: UserRuleSpec[] = []
+  confirmedRules: UserRuleSpec[] = [],
+  options?: {
+    currentWeekDateKeys?: Set<string>;
+    nextWeekDays?: WeekDaySummary[];
+    nextWeekExisting?: ExistingActivitySummary[];
+    todayDateKey?: string;
+  }
 ): ScheduleValidationResult {
   const errors: string[] = [];
 
@@ -109,9 +115,19 @@ function validateScheduleInCode(
     return { valid: false, errors: ['Empty schedule produced.'] };
   }
 
+  const nextWeekDateKeys = new Set((options?.nextWeekDays || []).map((w) => w.dateKey));
+  const currentWeekDateKeys = options?.currentWeekDateKeys || new Set<string>();
+
   for (let i = 0; i < proposed.length; i++) {
     const p = proposed[i];
-    if (!eligibleDayIds.includes(p.dayId)) {
+    const inNextWeek = Boolean(p.dateKey && nextWeekDateKeys.has(p.dateKey));
+
+    if (options?.todayDateKey && p.dateKey && p.dateKey < options.todayDateKey) {
+      errors.push(`"${p.title}" was placed on past date ${p.dateKey} (before today ${options.todayDateKey}).`);
+      continue;
+    }
+
+    if (!inNextWeek && !eligibleDayIds.includes(p.dayId)) {
       errors.push(`"${p.title}" was placed on past/ineligible day ${p.dayId}.`);
       continue;
     }
@@ -120,10 +136,8 @@ function validateScheduleInCode(
     const pDur = p.endTime ? Math.max(5, hhmmToMinutes(p.endTime) - pStart) : parseDurationToMinutes(p.duration);
     const pEnd = pStart + pDur;
 
-    // Check against time preferences (morning / afternoon / custom)
-    const reqAct = activities.find(
-      (a) => a.title.trim().toLowerCase() === (p.title || '').trim().toLowerCase()
-    );
+    const baseTitle = String(p.title || '').replace(/\s*\(Part \d+\)$/i, '').trim().toLowerCase();
+    const reqAct = activities.find((a) => a.title.trim().toLowerCase() === baseTitle);
     if (reqAct) {
       if (reqAct.timePreference === 'afternoon' && pStart < 12 * 60) {
         errors.push(`Afternoon activity "${p.title}" starts before 12:00 (${p.time}).`);
@@ -144,20 +158,22 @@ function validateScheduleInCode(
     if (confirmedRules.length > 0) {
       const ruleCheck = validateZeroRuleViolations([p], confirmedRules);
       if (ruleCheck.removedItems.length > 0) {
-        errors.push(
-          `"${p.title}" violates user rule: ${ruleCheck.removedItems[0].reason}`
-        );
+        errors.push(`"${p.title}" violates user rule: ${ruleCheck.removedItems[0].reason}`);
       }
     }
 
     // Check collision with existing & locked activities on same day
-    for (const ex of existing) {
+    const relevantExisting = inNextWeek
+      ? options?.nextWeekExisting || existing
+      : existing;
+    for (const ex of relevantExisting) {
       const sameDay = p.dateKey && ex.dateKey ? p.dateKey === ex.dateKey : ex.dayId === p.dayId;
       if (!sameDay) continue;
       const exStart = hhmmToMinutes(ex.time || '09:00');
-      const exDur = ex.endTime && hhmmToMinutes(ex.endTime) > exStart
-        ? hhmmToMinutes(ex.endTime) - exStart
-        : parseDurationToMinutes(ex.duration);
+      const exDur =
+        ex.endTime && hhmmToMinutes(ex.endTime) > exStart
+          ? hhmmToMinutes(ex.endTime) - exStart
+          : parseDurationToMinutes(ex.duration);
       const exEnd = exStart + exDur;
 
       if (pStart < exEnd && exStart < pEnd) {
@@ -177,11 +193,34 @@ function validateScheduleInCode(
       const qEnd = qStart + qDur;
 
       if (pStart < qEnd && qStart < pEnd) {
-        errors.push(
-          `"${p.title}" (${p.time}) overlaps with "${q.title}" (${q.time}) on ${p.dayId}.`
-        );
+        errors.push(`"${p.title}" (${p.time}) overlaps with "${q.title}" (${q.time}) on ${p.dayId}.`);
       }
     }
+  }
+
+  // Enforce NO partial placement in the current week: if an activity wants N times/week,
+  // either all N sessions fit in the current week OR 0 sessions go into the current week.
+  if (currentWeekDateKeys.size > 0) {
+    const curWeekSessionsByTitle = new Map<string, Set<string>>();
+    proposed.forEach((p) => {
+      if (p.dateKey && !currentWeekDateKeys.has(p.dateKey)) return;
+      const baseTitle = String(p.title || '').replace(/\s*\(Part \d+\)$/i, '').trim().toLowerCase();
+      if (!curWeekSessionsByTitle.has(baseTitle)) {
+        curWeekSessionsByTitle.set(baseTitle, new Set());
+      }
+      curWeekSessionsByTitle.get(baseTitle)!.add(`${p.dayId}_${p.dateKey || ''}`);
+    });
+
+    activities.forEach((act) => {
+      const key = act.title.trim().toLowerCase();
+      const placedCount = curWeekSessionsByTitle.get(key)?.size || 0;
+      const expected = Math.max(1, act.frequency || 1);
+      if (placedCount > 0 && placedCount < expected) {
+        errors.push(
+          `"${act.title}" requested ${expected}x/week, but only ${placedCount} sessions were placed in the current week. Never add a partial week—omit from current week and place starting next week or report unplaced.`
+        );
+      }
+    });
   }
 
   return { valid: errors.length === 0, errors };
@@ -282,7 +321,7 @@ INSTRUCTIONS:
    - startDate: YYYY-MM-DD (inclusive). If year is missing (e.g. "December 15"), ALWAYS pick the nearest upcoming date on or after ${todayIso} and NEVER mark it unclear.
    - endDate: YYYY-MM-DD (inclusive). Example: "my classes finish on December 15" -> endDate = nearest upcoming Dec 15 (inclusive), targetActivity = "classes".
    - includedDays: array of 'mon','tue','wed','thu','fri','sat','sun' (e.g. "gym only on Tuesdays and Thursdays" -> ["tue","thu"]).
-   - excludedDays: array of 'mon'..'sun'.
+   - excludedDays: array of 'mon'..'sun' (e.g. "Friday and Saturday aren't available" or "can't do Fri and Sat" -> ["fri","sat"]).
    - excludedDates: array of YYYY-MM-DD dates to skip.
    - activitiesToSkip: array of activity names to exclude/omit.
    - timeLimits: { earliestStart?: "HH:MM", latestEnd?: "HH:MM" } (e.g. "nothing before 10:00" -> earliestStart: "10:00" ONLY; do NOT set latestEnd).
@@ -331,17 +370,23 @@ app.post('/api/gemini/schedule-activities', async (req, res) => {
       activities,
       existingActivities,
       weekDays,
+      nextWeekDays = [],
+      nextWeekExistingActivities = [],
       refinementFeedback,
       previousProposal,
       currentDayId,
+      todayDateKey,
       confirmedRules,
     }: {
       activities: BatchActivityRequest[];
       existingActivities: ExistingActivitySummary[];
       weekDays: WeekDaySummary[];
+      nextWeekDays?: WeekDaySummary[];
+      nextWeekExistingActivities?: ExistingActivitySummary[];
       refinementFeedback?: string;
       previousProposal?: any[];
       currentDayId?: string;
+      todayDateKey?: string;
       confirmedRules?: UserRuleSpec[];
     } = req.body;
 
@@ -349,17 +394,30 @@ app.post('/api/gemini/schedule-activities', async (req, res) => {
       return res.status(400).json({ error: 'No activities provided' });
     }
 
-    // Build active user rules (prefer confirmedRules from UI, else extract deterministically)
+    // Build active user rules: combine confirmedRules + deterministic extraction from activity descriptions & refinementFeedback
     const fallbackTexts = [
       ...activities.map((a) => (a.description ? `${a.title}: ${a.description}` : '')).filter(Boolean),
       refinementFeedback || '',
     ].filter(Boolean);
+    const autoExtracted = extractUserRulesDeterministic(fallbackTexts, {
+      refDate: todayDateKey ? new Date(`${todayDateKey}T00:00:00`) : new Date(),
+    }).rules;
     const activeRules: UserRuleSpec[] =
       Array.isArray(confirmedRules) && confirmedRules.length > 0
-        ? confirmedRules.filter((r) => r.enabled !== false)
-        : extractUserRulesDeterministic(fallbackTexts).rules;
+        ? [
+            ...confirmedRules.filter((r) => r.enabled !== false),
+            ...autoExtracted.filter(
+              (ar) =>
+                !confirmedRules.some(
+                  (cr) =>
+                    cr.sourceText.trim().toLowerCase() === ar.sourceText.trim().toLowerCase() ||
+                    cr.summary.trim().toLowerCase() === ar.summary.trim().toLowerCase()
+                )
+            ),
+          ]
+        : autoExtracted;
 
-    // Determine eligible days for scheduling: ONLY current day and subsequent days
+    // Determine eligible days for scheduling: ONLY current real day and subsequent days
     let eligibleDayIds = ALL_DAY_IDS;
     let pastDayIds: string[] = [];
     if (currentDayId && ALL_DAY_IDS.includes(currentDayId)) {
@@ -367,6 +425,8 @@ app.post('/api/gemini/schedule-activities', async (req, res) => {
       eligibleDayIds = ALL_DAY_IDS.slice(todayIdx);
       pastDayIds = ALL_DAY_IDS.slice(0, todayIdx);
     }
+
+    const currentWeekDateKeys = new Set((weekDays || []).map((w) => w.dateKey));
 
     const systemPrompt = `${MANDATORY_USER_PRIORITY_INSTRUCTION}
 
@@ -381,26 +441,27 @@ PRIORITY ORDER:
 
 ${activeRules.length > 0 ? `CONFIRMED USER RULES (MUST NEVER BE VIOLATED):\n${activeRules.map((r, i) => `${i + 1}. ${r.summary}`).join('\n')}\n` : ''}
 STRICT PRIORITY RULES (FOLLOW IN ORDER 1 THROUGH 7):
-0. ELIGIBLE DAYS:
-   - Today is ${currentDayId || 'today'}. Place new activities ONLY on ${eligibleDayIds.join(', ')}. Never place on past days (${pastDayIds.join(', ') || 'none'}).
+0. ELIGIBLE DAYS & FULL-WEEK COMPLETENESS:
+   - Real today is ${currentDayId || 'today'} (${todayDateKey || 'today'}). Current week eligible days are ONLY ${eligibleDayIds.join(', ')}. Never place on past days (${pastDayIds.join(', ') || 'none'}) or dates before ${todayDateKey || 'today'}.
    - Treat ALL LOCKED existing activities ("locked": true) as IMMOVABLE FIXED BLOCKS. Never overlap, move, resize, or remove them.
+   - CRITICAL COMPLETENESS RULE: If an activity requests N times per week (frequency = N), NEVER add partial sessions (e.g., 1 or 2 out of 3) to the current week when unavailable/excluded/locked days prevent placing ALL N sessions in the current week. Instead, omit it from the current week completely and either schedule ALL N sessions starting next week (if recurring and next week fits all N) or list it in unplacedActivities with the exact reason.
 1. RULE 1 (RESPECT USER DAY, TIME, DURATION & LIMITS):
    - Honor any day, specific time, duration (including <30m like 10m/15m/20m), earliestHour/latestHour, start/end dates, excluded days/dates, or skip requests given by the user.
    - Afternoon preference MUST start at or after 12:00. Morning MUST finish by 12:00.
 2. RULE 2 (SINGLE CONTIGUOUS BLOCK):
    - Keep each activity session in one continuous block. Split a session only when no single free slot fits it.
 3. RULE 3 (GROUP SIMILAR ACTIVITIES):
-   - Group similar themes/categories on the same day when possible (e.g. related study subjects or creative blocks), balanced against Rule 5.
+   - Group similar themes/categories on the same day when possible, balanced against Rule 5.
 4. RULE 4 (10–15 MINUTE BUFFER):
-   - Always leave a 10 to 15 minute transition buffer between any two activities (before and after locked blocks, existing activities, and new sessions).
+   - Always leave a 10 to 15 minute transition buffer between any two activities.
 5. RULE 5 (SPREAD THE LOAD):
    - Distribute activities evenly across eligible days. Avoid overloaded days next to completely empty days.
 6. RULE 6 (DEMANDING ACTIVITIES IN PREFERRED HOURS):
-   - Place demanding cognitive/physical activities (study, deep work, coding, math, research, workouts without explicit time) in mornings (08:00–12:00) by default when user picked "anytime" — UNLESS a user time-limit rule forbids it.
+   - Place demanding cognitive/physical activities in mornings (08:00–12:00) by default when user picked "anytime" — UNLESS a user time-limit rule forbids it.
 7. RULE 7 (PROTECT MEALS, SLEEP & TRAVEL):
-   - Keep sleep (00:00–07:00 and 23:00–24:00), meals (12:00–13:00 lunch, 19:00–20:00 dinner), and 15m travel buffer around locked blocks free unless user explicitly requested those hours.
+   - Keep sleep (00:00–07:00 and 23:00–24:00), meals (12:00–13:00 lunch, 19:00–20:00 dinner), and 15m travel buffer free unless user explicitly requested those hours.
 8. ZERO OVERLAPS & CLEAN JSON:
-   - Build a free-slot map per day and place ONLY inside open slots. If an activity cannot fit without violating rules/locks, omit it from scheduledActivities and list it in unplacedActivities with 3 closest alternative slots.`;
+   - Build a free-slot map per day and place ONLY inside open slots. Never place on excluded/unavailable days.`;
 
     const baseUserPrompt = `Arrange these activities cleanly into free slots:
 
@@ -408,13 +469,15 @@ REQUESTED ACTIVITIES:
 ${JSON.stringify(activities, null, 2)}
 
 ${activeRules.length > 0 ? `CONFIRMED USER RULES (STRUCTURED):\n${JSON.stringify(activeRules, null, 2)}\n` : ''}
-TODAY: ${currentDayId || 'N/A'}
+TODAY: ${currentDayId || 'N/A'} (${todayDateKey || 'N/A'})
 ELIGIBLE DAYS THIS WEEK: ${JSON.stringify(eligibleDayIds)}
-WEEK CALENDAR DAYS:
+CURRENT WEEK CALENDAR DAYS:
 ${JSON.stringify(weekDays.filter((w) => eligibleDayIds.includes(w.dayId)), null, 2)}
+${nextWeekDays.length > 0 ? `NEXT WEEK CALENDAR DAYS (use ONLY if full requested frequency cannot fit in current week):\n${JSON.stringify(nextWeekDays, null, 2)}` : ''}
 
-EXISTING & LOCKED ACTIVITIES ALREADY PLACED (treat "locked": true as hard immovable blocks; leave 10-15m buffer):
+EXISTING & LOCKED ACTIVITIES IN CURRENT WEEK:
 ${JSON.stringify(existingActivities, null, 2)}
+${nextWeekExistingActivities.length > 0 ? `EXISTING & LOCKED ACTIVITIES IN NEXT WEEK:\n${JSON.stringify(nextWeekExistingActivities, null, 2)}` : ''}
 ${
   refinementFeedback
     ? `
@@ -422,7 +485,7 @@ USER REFINEMENT FEEDBACK:
 "${refinementFeedback}"
 PREVIOUS PROPOSAL:
 ${JSON.stringify(previousProposal || [], null, 2)}
-Apply requested changes while obeying all user rules, Rules 1–7, and zero overlaps.`
+Apply requested changes while obeying all user rules, completeness, Rules 1–7, and zero overlaps.`
     : ''
 }`;
 
@@ -510,7 +573,13 @@ Apply requested changes while obeying all user rules, Rules 1–7, and zero over
               existingActivities || [],
               eligibleDayIds,
               activities,
-              activeRules
+              activeRules,
+              {
+                currentWeekDateKeys,
+                nextWeekDays,
+                nextWeekExisting: nextWeekExistingActivities,
+                todayDateKey,
+              }
             );
 
             if (validation.valid) {
@@ -532,9 +601,9 @@ Apply requested changes while obeying all user rules, Rules 1–7, and zero over
               );
               attemptPrompt = `${baseUserPrompt}
 
-PREVIOUS ATTEMPT HAD OVERLAPS / USER RULE VIOLATIONS:
+PREVIOUS ATTEMPT HAD OVERLAPS / INCOMPLETE CURRENT WEEK / USER RULE VIOLATIONS:
 ${validation.errors.join('\n')}
-You MUST re-run placement and fix EVERY overlap and rule violation cleanly. Never place inside any existing or locked activity or outside user limits.`;
+You MUST re-run placement and fix EVERY overlap, incomplete current-week placement, and rule violation cleanly.`;
             }
           }
 
@@ -547,31 +616,57 @@ You MUST re-run placement and fix EVERY overlap and rule violation cleanly. Neve
       }
     }
 
-    // Also compute deterministic smart placement if AI failed validation or left requested sessions out
+    // Compute deterministic smart placement (current week all-or-nothing + next week deferral)
     const algoPlan = fallbackSmartScheduler(
       activities,
       existingActivities || [],
       weekDays || [],
       currentDayId,
-      activeRules
+      activeRules,
+      nextWeekDays || [],
+      nextWeekExistingActivities || [],
+      todayDateKey
     );
 
-    // Final safety gate: validate AI result one more time; if invalid or empty, use guaranteed-valid smart algorithmic placement
+    // Final safety gate: validate AI result one more time; if invalid, empty when algoPlan succeeded,
+    // or if algoPlan detected deferred/unplaced constraints AI overlooked, enforce algoPlan cleanly.
     const finalCheck = validateScheduleInCode(
       scheduledResults,
       existingActivities || [],
       eligibleDayIds,
       activities,
-      activeRules
+      activeRules,
+      {
+        currentWeekDateKeys,
+        nextWeekDays,
+        nextWeekExisting: nextWeekExistingActivities,
+        todayDateKey,
+      }
     );
 
-    if (!finalCheck.valid || (scheduledResults.length === 0 && algoPlan.scheduledActivities.length > 0)) {
+    const hasAlgoDeferredOrBlocked =
+      algoPlan.deferredToNextWeek.length > 0 || algoPlan.unplacedActivities.length > 0;
+    const aiMissedNextWeekPlacement = algoPlan.deferredToNextWeek.some((def) => {
+      const norm = def.title.trim().toLowerCase();
+      return !scheduledResults.some(
+        (s) =>
+          s.title.trim().toLowerCase() === norm &&
+          s.dateKey &&
+          !currentWeekDateKeys.has(s.dateKey)
+      );
+    });
+
+    if (
+      !finalCheck.valid ||
+      (scheduledResults.length === 0 &&
+        (algoPlan.scheduledActivities.length > 0 || hasAlgoDeferredOrBlocked)) ||
+      aiMissedNextWeekPlacement
+    ) {
       scheduledResults = algoPlan.scheduledActivities;
       unplacedActivities = algoPlan.unplacedActivities;
       reasoning = algoPlan.reasoning;
       successfulModel = 'smart-slot-architect';
     } else if (algoPlan.unplacedActivities.length > 0) {
-      // Ensure every unplaced activity has a clean title, concise reason, and valid 3 closest alternatives
       const placedCounts = new Map<string, number>();
       scheduledResults.forEach((s) => {
         const key = String(s.title || '').replace(/\s*\(Part \d+\)$/i, '').trim().toLowerCase();
@@ -621,13 +716,15 @@ You MUST re-run placement and fix EVERY overlap and rule violation cleanly. Neve
         endTime: item.endTime,
         duration: item.duration,
         repeat: item.repeat || 'weekly',
+        recurrenceEndDate: item.recurrenceEndDate,
+        excludedDates: item.excludedDates,
         category: item.category || 'Focus',
         notes: item.notes,
         completed: false,
         status: 'todo',
       })),
       activeRules,
-      { defaultAnchorDateKey: weekDays[0]?.dateKey }
+      { defaultAnchorDateKey: todayDateKey || weekDays[0]?.dateKey }
     );
 
     return res.json({
@@ -636,6 +733,7 @@ You MUST re-run placement and fix EVERY overlap and rule violation cleanly. Neve
       modelUsed: successfulModel || 'smart-slot-architect',
       scheduledActivities: ruleVerification.acceptedTasks,
       unplacedActivities,
+      deferredToNextWeek: algoPlan.deferredToNextWeek,
       ruleReport: {
         removedCount: ruleVerification.removedCount,
         cappedRecurringCount: ruleVerification.cappedRecurringCount,
@@ -920,25 +1018,57 @@ function isDemandingActivity(title: string, notes?: string): boolean {
 
 function parseExplicitDayPreferences(description?: string): string[] {
   if (!description) return [];
-  const lower = description.toLowerCase();
+  // Strip clauses that express exclusions/unavailability so "not on Friday" never reads as preferring Friday
+  const bundle = extractUserRulesDeterministic(description);
+  const excludedClauses = new Set(
+    bundle.rules
+      .filter((r) => (r.excludedDays && r.excludedDays.length > 0) || (r.excludedDates && r.excludedDates.length > 0))
+      .map((r) => r.sourceText.trim().toLowerCase())
+  );
+
+  // If user stated explicit includedDays rules ("only on Tue/Thu"), honor those directly
+  const explicitIncluded = bundle.rules.flatMap((r) => r.includedDays || []);
+  if (explicitIncluded.length > 0) {
+    return Array.from(new Set(explicitIncluded));
+  }
+
+  const positiveText = description
+    .split(/(?<=[.!?\n;])\s+|\n+|;+/)
+    .map((s) => s.trim())
+    .filter((s) => {
+      const clean = s.replace(/[.!?]+$/, '').trim().toLowerCase();
+      if (excludedClauses.has(clean)) return false;
+      if (
+        /\b(not\s+available|unavailable|not\s+on|never\s+on|avoid|skip|except|off\s+on|can'?t|cannot|don'?t|do\s+not|busy|blocked|aren't\s+available|isn't\s+available)\b/i.test(
+          clean
+        )
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .join(' ');
+
+  if (!positiveText.trim()) return [];
+  const lower = positiveText.toLowerCase();
   const matched: string[] = [];
   const patterns: [RegExp, string][] = [
-    [/\b(mon|monday)\b/, 'mon'],
-    [/\b(tue|tues|tuesday)\b/, 'tue'],
-    [/\b(wed|wednesday)\b/, 'wed'],
-    [/\b(thu|thur|thurs|thursday)\b/, 'thu'],
-    [/\b(fri|friday)\b/, 'fri'],
-    [/\b(sat|saturday)\b/, 'sat'],
-    [/\b(sun|sunday)\b/, 'sun'],
+    [/\b(mon|monday|mondays)\b/, 'mon'],
+    [/\b(tue|tues|tuesday|tuesdays)\b/, 'tue'],
+    [/\b(wed|wednesday|wednesdays)\b/, 'wed'],
+    [/\b(thu|thur|thurs|thursday|thursdays)\b/, 'thu'],
+    [/\b(fri|friday|fridays)\b/, 'fri'],
+    [/\b(sat|saturday|saturdays)\b/, 'sat'],
+    [/\b(sun|sunday|sundays)\b/, 'sun'],
   ];
   patterns.forEach(([re, id]) => {
     if (re.test(lower)) matched.push(id);
   });
-  if (/\bweekend\b/.test(lower)) {
+  if (/\bweekends?\b/.test(lower)) {
     if (!matched.includes('sat')) matched.push('sat');
     if (!matched.includes('sun')) matched.push('sun');
   }
-  if (/\bweekday\b/.test(lower)) {
+  if (/\bweekdays?\b/.test(lower)) {
     ['mon', 'tue', 'wed', 'thu', 'fri'].forEach((id) => {
       if (!matched.includes(id)) matched.push(id);
     });
@@ -959,62 +1089,94 @@ function parseExplicitStartTime(description?: string): number | null {
   return null;
 }
 
-// Smart Free-Slot Architect (enforces User Rules FIRST, Locked blocks, Rules 1-7, 15m buffers, and 3 closest alternatives)
+interface DeferredActivityNotice {
+  title: string;
+  requestedFrequency: number;
+  currentWeekFitCount: number;
+  reason: string;
+  warningMessage: string;
+  nextWeekSessions: {
+    dayId: string;
+    dateKey: string;
+    time: string;
+    endTime: string;
+  }[];
+}
+
+// Smart Free-Slot Architect (enforces User Rules FIRST, Locked blocks, full-week frequency completeness, next-week deferral, and 3 closest alternatives)
 function fallbackSmartScheduler(
   activities: BatchActivityRequest[],
   existing: ExistingActivitySummary[],
   weekDays: WeekDaySummary[],
   currentDayId?: string,
-  confirmedRules: UserRuleSpec[] = []
+  confirmedRules: UserRuleSpec[] = [],
+  nextWeekDays: WeekDaySummary[] = [],
+  nextWeekExisting: ExistingActivitySummary[] = [],
+  todayDateKey?: string
 ): {
   scheduledActivities: any[];
   unplacedActivities: any[];
+  deferredToNextWeek: DeferredActivityNotice[];
   reasoning: string;
 } {
   const BUFFER_MINS = 15; // Rule 4: 10-15 min transition buffer
   const results: any[] = [];
   const unplacedActivities: any[] = [];
+  const deferredToNextWeek: DeferredActivityNotice[] = [];
 
-  // Only schedule from current day onwards
-  let eligibleDays = ALL_DAY_IDS;
+  // Only schedule current week from current real day onwards
+  let eligibleCurrentDays = ALL_DAY_IDS;
   if (currentDayId && ALL_DAY_IDS.includes(currentDayId)) {
     const todayIdx = ALL_DAY_IDS.indexOf(currentDayId);
-    eligibleDays = ALL_DAY_IDS.slice(todayIdx);
+    eligibleCurrentDays = ALL_DAY_IDS.slice(todayIdx);
   }
 
-  // Build free/busy interval map per day (locked blocks + existing activities)
-  const dayBusyMap: Record<string, DayInterval[]> = {};
-  ALL_DAY_IDS.forEach((d) => {
-    dayBusyMap[d] = [];
-  });
-
-  existing.forEach((act) => {
-    const dayKey = ALL_DAY_IDS.includes(act.dayId) ? act.dayId : 'mon';
-    const start = hhmmToMinutes(act.time || '09:00');
-    const dur =
-      act.endTime && hhmmToMinutes(act.endTime) > start
-        ? hhmmToMinutes(act.endTime) - start
-        : parseDurationToMinutes(act.duration);
-    dayBusyMap[dayKey].push({
-      start,
-      end: Math.min(1440, start + dur),
-      locked: Boolean(act.locked),
-      category: act.category || classifyActivityCategory(act.title),
-      title: act.title,
+  const buildBusyMap = (items: ExistingActivitySummary[]): Record<string, DayInterval[]> => {
+    const map: Record<string, DayInterval[]> = {};
+    ALL_DAY_IDS.forEach((d) => {
+      map[d] = [];
     });
-  });
+    items.forEach((act) => {
+      const dayKey = ALL_DAY_IDS.includes(act.dayId) ? act.dayId : 'mon';
+      const start = hhmmToMinutes(act.time || '09:00');
+      const dur =
+        act.endTime && hhmmToMinutes(act.endTime) > start
+          ? hhmmToMinutes(act.endTime) - start
+          : parseDurationToMinutes(act.duration);
+      map[dayKey].push({
+        start,
+        end: Math.min(1440, start + dur),
+        locked: Boolean(act.locked),
+        category: act.category || classifyActivityCategory(act.title),
+        title: act.title,
+      });
+    });
+    return map;
+  };
+
+  const cloneBusyMap = (m: Record<string, DayInterval[]>): Record<string, DayInterval[]> => {
+    const copy: Record<string, DayInterval[]> = {};
+    ALL_DAY_IDS.forEach((d) => {
+      copy[d] = [...(m[d] || [])];
+    });
+    return copy;
+  };
+
+  let curBusyMap = buildBusyMap(existing);
+  let nextBusyMap = buildBusyMap(
+    nextWeekExisting.length > 0 ? nextWeekExisting : existing.filter((e) => e.locked)
+  );
 
   const isMealOrSleepTime = (startM: number, endM: number, allowMealOrSleep: boolean): boolean => {
     if (allowMealOrSleep) return false;
-    // Sleep: 00:00-07:00 (0..420) and 23:00-24:00 (1380..1440)
     if (startM < 7 * 60 || endM > 23 * 60) return true;
-    // Lunch: 12:00-13:00 (720..780), Dinner: 19:00-20:00 (1140..1200)
     if (startM < 13 * 60 && 12 * 60 < endM) return true;
     if (startM < 20 * 60 && 19 * 60 < endM) return true;
     return false;
   };
 
-  const canPlaceOnDay = (
+  const canPlaceOnDayMap = (
+    busyMap: Record<string, DayInterval[]>,
     dayId: string,
     startM: number,
     endM: number,
@@ -1024,11 +1186,9 @@ function fallbackSmartScheduler(
     if (startM < 0 || endM > 1440 || startM >= endM) return false;
     if (isMealOrSleepTime(startM, endM, allowMealOrSleep)) return false;
 
-    const busyList = dayBusyMap[dayId] || [];
+    const busyList = busyMap[dayId] || [];
     for (const b of busyList) {
-      // Locked or existing activities can NEVER be overlapped
       if (startM < b.end && b.start < endM) return false;
-      // Rule 4: Leave 10-15 minute buffer around locked/existing/placed activities
       if (enforceBuffer) {
         const buf = BUFFER_MINS;
         if (startM < b.end + buf && b.start - buf < endM) return false;
@@ -1071,7 +1231,6 @@ function fallbackSmartScheduler(
       allowCustomMealSleep = true;
     }
 
-    // Apply confirmed user rule time limits with HIGHEST priority
     matchingRules.forEach((r) => {
       if (r.timeLimits?.earliestStart) {
         minStart = Math.max(minStart, hhmmToMinutes(r.timeLimits.earliestStart));
@@ -1087,13 +1246,15 @@ function fallbackSmartScheduler(
   };
 
   const getCandidateDaysOrdered = (
+    busyMap: Record<string, DayInterval[]>,
+    targetWeekDays: WeekDaySummary[],
+    baseEligibleDays: string[],
     preferredDays: string[],
     category: string,
     matchingRules: UserRuleSpec[]
   ): string[] => {
-    let allowedDays = [...eligibleDays];
+    let allowedDays = [...baseEligibleDays];
 
-    // Enforce user includedDays / excludedDays / startDate / endDate / excludedDates
     matchingRules.forEach((r) => {
       if (r.includedDays && r.includedDays.length > 0) {
         allowedDays = allowedDays.filter((d) => r.includedDays!.includes(d as any));
@@ -1101,28 +1262,33 @@ function fallbackSmartScheduler(
       if (r.excludedDays && r.excludedDays.length > 0) {
         allowedDays = allowedDays.filter((d) => !r.excludedDays!.includes(d as any));
       }
+      if (r.startDate) {
+        allowedDays = allowedDays.filter((d) => {
+          const wd = targetWeekDays.find((w) => w.dayId === d);
+          return !wd || wd.dateKey >= r.startDate!;
+        });
+      }
       if (r.endDate) {
         allowedDays = allowedDays.filter((d) => {
-          const wd = weekDays.find((w) => w.dayId === d);
+          const wd = targetWeekDays.find((w) => w.dayId === d);
           return !wd || wd.dateKey <= r.endDate!;
         });
       }
       if (r.excludedDates && r.excludedDates.length > 0) {
         allowedDays = allowedDays.filter((d) => {
-          const wd = weekDays.find((w) => w.dayId === d);
+          const wd = targetWeekDays.find((w) => w.dayId === d);
           return !wd || !r.excludedDates!.includes(wd.dateKey);
         });
       }
     });
 
-    const pool = preferredDays.length > 0
-      ? allowedDays.filter((d) => preferredDays.includes(d))
-      : allowedDays;
-    const searchDays = pool.length > 0 ? pool : allowedDays;
+    // STRICT: if user gave preferred/included days, NEVER fall back to disallowed days when pool is empty
+    const searchDays =
+      preferredDays.length > 0 ? allowedDays.filter((d) => preferredDays.includes(d)) : allowedDays;
 
     return searchDays.sort((a, b) => {
-      const aBusy = dayBusyMap[a] || [];
-      const bBusy = dayBusyMap[b] || [];
+      const aBusy = busyMap[a] || [];
+      const bBusy = busyMap[b] || [];
       const aMins = aBusy.reduce((s, iv) => s + (iv.end - iv.start), 0);
       const bMins = bBusy.reduce((s, iv) => s + (iv.end - iv.start), 0);
       const aSameCat = aBusy.some((iv) => iv.category === category) ? -25 : 0;
@@ -1131,7 +1297,8 @@ function fallbackSmartScheduler(
     });
   };
 
-  const findBestSlotOnDay = (
+  const findBestSlotOnDayMap = (
+    busyMap: Record<string, DayInterval[]>,
     dayId: string,
     durMins: number,
     minStart: number,
@@ -1171,22 +1338,190 @@ function fallbackSmartScheduler(
     });
 
     for (const s of candidates) {
-      if (canPlaceOnDay(dayId, s, s + durMins, true, allowMealOrSleep)) {
+      if (canPlaceOnDayMap(busyMap, dayId, s, s + durMins, true, allowMealOrSleep)) {
         return { start: s, end: s + durMins };
       }
     }
     for (const s of candidates) {
       const e = s + durMins;
       if (isMealOrSleepTime(s, e, allowMealOrSleep)) continue;
-      const busyList = dayBusyMap[dayId] || [];
+      const busyList = busyMap[dayId] || [];
       const blocked = busyList.some((b) => s < b.end + 10 && b.start - 10 < e);
       if (!blocked) return { start: s, end: e };
     }
     return null;
   };
 
+  const tryPlaceFullFrequencyOnWeek = (
+    act: BatchActivityRequest,
+    baseBusyMap: Record<string, DayInterval[]>,
+    targetWeekDays: WeekDaySummary[],
+    baseEligibleDays: string[],
+    category: string,
+    durMins: number,
+    minStart: number,
+    maxEnd: number,
+    preferMorning: boolean,
+    explicitStart: number | null,
+    explicitDays: string[],
+    allowCustomMealSleep: boolean,
+    matchingRules: UserRuleSpec[],
+    endRuleDate?: string
+  ): {
+    allFitted: boolean;
+    placedItems: any[];
+    nextBusyMap: Record<string, DayInterval[]>;
+  } => {
+    const requestedFreq = Math.max(1, act.frequency || 1);
+    const trialMap = cloneBusyMap(baseBusyMap);
+    const placedItems: any[] = [];
+
+    for (let repIdx = 0; repIdx < requestedFreq; repIdx++) {
+      const dayCandidates = getCandidateDaysOrdered(
+        trialMap,
+        targetWeekDays,
+        baseEligibleDays,
+        explicitDays,
+        category,
+        matchingRules
+      );
+      let placed = false;
+
+      for (const dayId of dayCandidates) {
+        const alreadyHasTitle = trialMap[dayId].some(
+          (b) => b.title.trim().toLowerCase() === act.title.trim().toLowerCase()
+        );
+        if (alreadyHasTitle) continue;
+
+        const slot = findBestSlotOnDayMap(
+          trialMap,
+          dayId,
+          durMins,
+          minStart,
+          maxEnd,
+          preferMorning,
+          explicitStart,
+          allowCustomMealSleep
+        );
+        if (slot) {
+          const matchedDay = targetWeekDays.find((d) => d.dayId === dayId) || targetWeekDays[0];
+          trialMap[dayId].push({
+            start: slot.start,
+            end: slot.end,
+            locked: false,
+            category,
+            title: act.title,
+          });
+          placedItems.push({
+            title: act.title,
+            dayId,
+            dateKey: matchedDay?.dateKey,
+            time: minutesToHhmm(slot.start),
+            endTime: minutesToHhmm(slot.end),
+            duration: act.duration || `${durMins}m`,
+            repeat: act.repeat || 'weekly',
+            recurrenceEndDate: endRuleDate,
+            category,
+            notes: act.description || `Scheduled session for ${act.title}`,
+          });
+          placed = true;
+          break;
+        }
+      }
+
+      if (!placed && durMins >= 40) {
+        const part1Dur = Math.floor(durMins / 2 / 5) * 5;
+        const part2Dur = durMins - part1Dur;
+        for (const dayId of dayCandidates) {
+          const alreadyHasTitle = trialMap[dayId].some(
+            (b) => b.title.trim().toLowerCase() === act.title.trim().toLowerCase()
+          );
+          if (alreadyHasTitle) continue;
+
+          const s1 = findBestSlotOnDayMap(
+            trialMap,
+            dayId,
+            part1Dur,
+            minStart,
+            maxEnd,
+            preferMorning,
+            explicitStart,
+            allowCustomMealSleep
+          );
+          if (!s1) continue;
+
+          trialMap[dayId].push({
+            start: s1.start,
+            end: s1.end,
+            locked: false,
+            category,
+            title: act.title,
+          });
+          const s2 = findBestSlotOnDayMap(
+            trialMap,
+            dayId,
+            part2Dur,
+            minStart,
+            maxEnd,
+            preferMorning,
+            null,
+            allowCustomMealSleep
+          );
+          if (s2) {
+            trialMap[dayId].push({
+              start: s2.start,
+              end: s2.end,
+              locked: false,
+              category,
+              title: act.title,
+            });
+            const matchedDay = targetWeekDays.find((d) => d.dayId === dayId) || targetWeekDays[0];
+            placedItems.push(
+              {
+                title: `${act.title} (Part 1)`,
+                dayId,
+                dateKey: matchedDay?.dateKey,
+                time: minutesToHhmm(s1.start),
+                endTime: minutesToHhmm(s1.end),
+                duration: `${part1Dur}m`,
+                repeat: act.repeat || 'weekly',
+                recurrenceEndDate: endRuleDate,
+                category,
+                notes: act.description || `Split session (no single ${act.duration} free slot fitted)`,
+              },
+              {
+                title: `${act.title} (Part 2)`,
+                dayId,
+                dateKey: matchedDay?.dateKey,
+                time: minutesToHhmm(s2.start),
+                endTime: minutesToHhmm(s2.end),
+                duration: `${part2Dur}m`,
+                repeat: act.repeat || 'weekly',
+                recurrenceEndDate: endRuleDate,
+                category,
+                notes: act.description || `Split session (no single ${act.duration} free slot fitted)`,
+              }
+            );
+            placed = true;
+            break;
+          } else {
+            trialMap[dayId].pop();
+          }
+        }
+      }
+
+      if (!placed) {
+        return { allFitted: false, placedItems, nextBusyMap: baseBusyMap };
+      }
+    }
+
+    return { allFitted: true, placedItems, nextBusyMap: trialMap };
+  };
+
   const computeThreeClosestAlternatives = (
     act: BatchActivityRequest,
+    busyMap: Record<string, DayInterval[]>,
+    targetWeekDays: WeekDaySummary[],
     durMins: number,
     minStart: number,
     maxEnd: number,
@@ -1205,10 +1540,10 @@ function fallbackSmartScheduler(
     const rankedSlots: { dayId: string; dateKey: string; start: number; end: number; score: number }[] = [];
 
     for (const dId of allowedDays) {
-      const matchedDay = weekDays.find((d) => d.dayId === dId) || weekDays[0];
+      const matchedDay = targetWeekDays.find((d) => d.dayId === dId) || targetWeekDays[0];
       for (let s = Math.max(0, minStart); s + durMins <= Math.min(1440, maxEnd); s += 30) {
         const e = s + durMins;
-        const busyList = dayBusyMap[dId] || [];
+        const busyList = busyMap[dId] || [];
         const collides = busyList.some((b) => s < b.end + 10 && b.start - 10 < e);
         if (!collides && !isMealOrSleepTime(s, e, minStart < 7 * 60 || maxEnd > 23 * 60)) {
           const mid = Math.round((s + e) / 2);
@@ -1241,6 +1576,42 @@ function fallbackSmartScheduler(
     }
 
     return alts;
+  };
+
+  const buildUnavailabilityReason = (
+    act: BatchActivityRequest,
+    matchingRules: UserRuleSpec[],
+    explicitDays: string[],
+    currentAllowedDays: string[],
+    currentFittedSessions: number
+  ): string => {
+    const requestedFreq = Math.max(1, act.frequency || 1);
+    const reasons: string[] = [];
+
+    const ruleSummaries = matchingRules.map((r) => r.summary).filter(Boolean);
+    if (ruleSummaries.length > 0) {
+      reasons.push(`your rules (${ruleSummaries.join('; ')})`);
+    } else if (explicitDays.length > 0) {
+      reasons.push(`your day selection (${explicitDays.map((d) => d.toUpperCase()).join(', ')})`);
+    }
+
+    if (eligibleCurrentDays.length < ALL_DAY_IDS.length) {
+      reasons.push(
+        `only ${eligibleCurrentDays.length} days remain in this week from today (${(currentDayId || 'today').toUpperCase()}${todayDateKey ? ` ${todayDateKey}` : ''})`
+      );
+    }
+
+    if (currentAllowedDays.length >= requestedFreq && currentFittedSessions < requestedFreq) {
+      reasons.push('locked or existing activities occupy the remaining free time slots');
+    }
+
+    if (reasons.length === 0) {
+      reasons.push(
+        `only ${currentFittedSessions} of ${requestedFreq} requested slots are free this week`
+      );
+    }
+
+    return reasons.join(' and ');
   };
 
   const prioritizedActivities = [...activities].sort((a, b) => {
@@ -1282,160 +1653,154 @@ function fallbackSmartScheduler(
       return !acc || r.endDate < acc ? r.endDate : acc;
     }, undefined);
 
-    const freq = Math.min(eligibleDays.length, Math.max(1, act.frequency || 1));
-    let scheduledCount = 0;
+    const requestedFreq = Math.max(1, act.frequency || 1);
+    const currentAllowedDays = getCandidateDaysOrdered(
+      curBusyMap,
+      weekDays,
+      eligibleCurrentDays,
+      explicitDays,
+      category,
+      matchingRules
+    );
 
-    for (let repIdx = 0; repIdx < freq; repIdx++) {
-      const dayCandidates = getCandidateDaysOrdered(explicitDays, category, matchingRules);
-      let placed = false;
+    // Try fitting ALL requestedFreq sessions in the current week
+    const currentAttempt = tryPlaceFullFrequencyOnWeek(
+      act,
+      curBusyMap,
+      weekDays,
+      eligibleCurrentDays,
+      category,
+      durMins,
+      minStart,
+      maxEnd,
+      preferMorning,
+      explicitStart,
+      explicitDays,
+      allowCustomMealSleep,
+      matchingRules,
+      endRuleDate
+    );
 
-      for (const dayId of dayCandidates) {
-        const alreadyHasTitle = dayBusyMap[dayId].some(
-          (b) => b.title.trim().toLowerCase() === act.title.trim().toLowerCase()
-        );
-        if (alreadyHasTitle) continue;
+    if (currentAttempt.allFitted) {
+      curBusyMap = currentAttempt.nextBusyMap;
+      results.push(...currentAttempt.placedItems);
+      return;
+    }
 
-        const slot = findBestSlotOnDay(
-          dayId,
-          durMins,
-          minStart,
-          maxEnd,
-          preferMorning,
-          explicitStart,
-          allowCustomMealSleep
-        );
-        if (slot) {
-          const matchedDay = weekDays.find((d) => d.dayId === dayId) || weekDays[0];
-          dayBusyMap[dayId].push({
-            start: slot.start,
-            end: slot.end,
-            locked: false,
-            category,
-            title: act.title,
-          });
-          results.push({
-            title: act.title,
-            dayId,
-            dateKey: matchedDay?.dateKey,
-            time: minutesToHhmm(slot.start),
-            endTime: minutesToHhmm(slot.end),
-            duration: act.duration || `${durMins}m`,
-            repeat: act.repeat || 'weekly',
-            recurrenceEndDate: endRuleDate,
-            category,
-            notes: act.description || `Scheduled session for ${act.title}`,
-          });
-          scheduledCount++;
-          placed = true;
-          break;
-        }
-      }
+    // Current week could NOT hold the full requested frequency:
+    // NEVER add partial sessions to the current week.
+    const fittedSessionsCount = new Set(
+      currentAttempt.placedItems.map((it) => `${it.dayId}_${it.dateKey || ''}`)
+    ).size;
+    const reasonText = buildUnavailabilityReason(
+      act,
+      matchingRules,
+      explicitDays,
+      currentAllowedDays,
+      fittedSessionsCount
+    );
 
-      // Rule 2 fallback: Split ONLY when no single contiguous slot fits (and duration >= 40m)
-      if (!placed && durMins >= 40) {
-        const part1Dur = Math.floor(durMins / 2 / 5) * 5;
-        const part2Dur = durMins - part1Dur;
-        for (const dayId of dayCandidates) {
-          const alreadyHasTitle = dayBusyMap[dayId].some(
-            (b) => b.title.trim().toLowerCase() === act.title.trim().toLowerCase()
-          );
-          if (alreadyHasTitle) continue;
+    const isRecurring = (act.repeat || 'weekly') !== 'once';
+    if (isRecurring && nextWeekDays.length > 0) {
+      const nextAttempt = tryPlaceFullFrequencyOnWeek(
+        act,
+        nextBusyMap,
+        nextWeekDays,
+        ALL_DAY_IDS,
+        category,
+        durMins,
+        minStart,
+        maxEnd,
+        preferMorning,
+        explicitStart,
+        explicitDays,
+        allowCustomMealSleep,
+        matchingRules,
+        endRuleDate
+      );
 
-          const s1 = findBestSlotOnDay(
-            dayId,
-            part1Dur,
-            minStart,
-            maxEnd,
-            preferMorning,
-            explicitStart,
-            allowCustomMealSleep
-          );
-          if (!s1) continue;
-
-          // Temporarily mark part 1 so part 2 obeys buffer around part 1
-          dayBusyMap[dayId].push({
-            start: s1.start,
-            end: s1.end,
-            locked: false,
-            category,
-            title: act.title,
-          });
-          const s2 = findBestSlotOnDay(
-            dayId,
-            part2Dur,
-            minStart,
-            maxEnd,
-            preferMorning,
-            null,
-            allowCustomMealSleep
-          );
-          if (s2) {
-            dayBusyMap[dayId].push({
-              start: s2.start,
-              end: s2.end,
-              locked: false,
-              category,
-              title: act.title,
-            });
-            const matchedDay = weekDays.find((d) => d.dayId === dayId) || weekDays[0];
-            results.push(
-              {
-                title: `${act.title} (Part 1)`,
-                dayId,
-                dateKey: matchedDay?.dateKey,
-                time: minutesToHhmm(s1.start),
-                endTime: minutesToHhmm(s1.end),
-                duration: `${part1Dur}m`,
-                repeat: act.repeat || 'weekly',
-                recurrenceEndDate: endRuleDate,
-                category,
-                notes: act.description || `Split session (no single ${act.duration} free slot fitted)`,
-              },
-              {
-                title: `${act.title} (Part 2)`,
-                dayId,
-                dateKey: matchedDay?.dateKey,
-                time: minutesToHhmm(s2.start),
-                endTime: minutesToHhmm(s2.end),
-                duration: `${part2Dur}m`,
-                repeat: act.repeat || 'weekly',
-                recurrenceEndDate: endRuleDate,
-                category,
-                notes: act.description || `Split session (no single ${act.duration} free slot fitted)`,
-              }
-            );
-            scheduledCount++;
-            placed = true;
-            break;
-          } else {
-            // Roll back temporary part 1
-            dayBusyMap[dayId].pop();
-          }
-        }
-      }
-
-      if (!placed) {
-        const alts = computeThreeClosestAlternatives(act, durMins, minStart, maxEnd, dayCandidates);
-        unplacedActivities.push({
+      if (nextAttempt.allFitted) {
+        nextBusyMap = nextAttempt.nextBusyMap;
+        results.push(...nextAttempt.placedItems);
+        deferredToNextWeek.push({
           title: act.title,
-          reason:
-            alts.length > 0
-              ? `No open free slot within your selected window/rules with a 15-minute buffer around locked/placed blocks.`
-              : `No open free slot available across remaining allowed days for "${act.title}" (${act.duration}).`,
-          alternatives: alts,
+          requestedFrequency: requestedFreq,
+          currentWeekFitCount: fittedSessionsCount,
+          reason: reasonText,
+          warningMessage: `In the current week, "${act.title}" (${requestedFreq}x/week) could not be added because ${reasonText}. It was NOT added to this week, and next week it will be correctly added and arranged.`,
+          nextWeekSessions: nextAttempt.placedItems.map((it) => ({
+            dayId: it.dayId,
+            dateKey: it.dateKey,
+            time: it.time,
+            endTime: it.endTime,
+          })),
         });
-        break;
+        return;
       }
     }
+
+    // Even next week cannot fit full requested frequency (or repeat === 'once') -> keep unplaced, ZERO partial placement
+    const nextAllowedDays =
+      nextWeekDays.length > 0
+        ? getCandidateDaysOrdered(
+            nextBusyMap,
+            nextWeekDays,
+            ALL_DAY_IDS,
+            explicitDays,
+            category,
+            matchingRules
+          )
+        : currentAllowedDays;
+
+    const alts =
+      currentAllowedDays.length > 0
+        ? computeThreeClosestAlternatives(
+            act,
+            curBusyMap,
+            weekDays,
+            durMins,
+            minStart,
+            maxEnd,
+            currentAllowedDays
+          )
+        : computeThreeClosestAlternatives(
+            act,
+            nextBusyMap,
+            nextWeekDays.length > 0 ? nextWeekDays : weekDays,
+            durMins,
+            minStart,
+            maxEnd,
+            nextAllowedDays
+          );
+
+    unplacedActivities.push({
+      title: act.title,
+      reason: `Could not schedule all ${requestedFreq}x/week because ${reasonText}.`,
+      alternatives: alts,
+    });
   });
+
+  const reasoningParts: string[] = [];
+  if (results.length > 0 && deferredToNextWeek.length === 0) {
+    reasoningParts.push(
+      'All activities placed in conflict-free slots from today forward, respecting locked blocks, your rules, 15-minute buffers, and balanced load.'
+    );
+  } else if (deferredToNextWeek.length > 0) {
+    reasoningParts.push(
+      `${deferredToNextWeek.map((d) => `"${d.title}"`).join(', ')} could not fit all requested sessions in the current week and ${deferredToNextWeek.length === 1 ? 'was' : 'were'} arranged starting next week instead.`
+    );
+  }
+  if (unplacedActivities.length > 0) {
+    reasoningParts.push(
+      `${unplacedActivities.length} activity(ies) could not fit their full requested frequency under current rules/slots.`
+    );
+  }
 
   return {
     scheduledActivities: results,
     unplacedActivities,
-    reasoning:
-      unplacedActivities.length > 0
-        ? `Placed ${results.length} session(s) around your locked blocks with 15-minute buffers; ${unplacedActivities.length} item(s) could not fit their requested window and include 3 closest alternatives.`
-        : 'All activities placed in conflict-free slots respecting locked blocks, 15-minute transition buffers, meals/sleep boundaries, and balanced daily load.',
+    deferredToNextWeek,
+    reasoning: reasoningParts.join(' '),
   };
 }
 

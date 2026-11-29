@@ -63,6 +63,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   const [isEditingIntention, setIsEditingIntention] = useState(false);
   const [tempIntention, setTempIntention] = useState(anchorIntention);
   const [showBatchAiDropdown, setShowBatchAiDropdown] = useState(false);
+  const [confirmRemoveAllBatch, setConfirmRemoveAllBatch] = useState(false);
 
   // Mobile responsive week calendar controls (Task 4: default 4 days on screens < 768px)
   const [isMobile, setIsMobile] = useState<boolean>(() =>
@@ -316,7 +317,10 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
             <div className="relative">
               <button
                 type="button"
-                onClick={() => setShowBatchAiDropdown(!showBatchAiDropdown)}
+                onClick={() => {
+                  setShowBatchAiDropdown((prev) => !prev);
+                  setConfirmRemoveAllBatch(false);
+                }}
                 className="flex items-center gap-1.5 bg-[#2e4faa]/10 dark:bg-[#2e4faa]/20 hover:bg-[#2e4faa]/20 text-[#2e4faa] dark:text-[#7d9eff] border border-[#2e4faa]/30 px-3 py-1.5 rounded-full text-xs font-semibold shadow-xs transition-colors cursor-pointer"
                 title="Manage AI activities"
               >
@@ -330,25 +334,42 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
               {/* Popover listing all Batch AI activities with Remove All option (shown ONLY after clicking button) */}
               {showBatchAiDropdown && (
                 <div className="absolute right-0 mt-2 w-72 bg-white dark:bg-[#1a1b1e] rounded-xl shadow-[0_12px_32px_rgba(0,0,0,0.18)] border border-black/[0.08] dark:border-white/[0.1] p-3 z-50 flex flex-col gap-2 animate-fadeIn">
-                  <div className="flex items-center justify-between pb-2 border-b border-black/[0.05] dark:border-white/[0.06] px-0.5">
-                    <span className="text-xs font-bold text-[#1b1c19] dark:text-white">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-black/[0.05] dark:border-white/[0.06] px-0.5">
+                    <span className="text-xs font-bold text-[#1b1c19] dark:text-white shrink-0">
                       AI Activities ({batchAiTasks.length})
                     </span>
-                    {onRemoveAllBatchActivities && (
+                    {onRemoveAllBatchActivities && !confirmRemoveAllBatch && (
                       <button
                         type="button"
-                        onClick={() => {
-                          if (window.confirm(`Remove all ${batchAiTasks.length} batch AI activities from your schedule?`)) {
-                            onRemoveAllBatchActivities();
-                            setShowBatchAiDropdown(false);
-                            zenAudio.playChime();
-                          }
-                        }}
-                        className="text-xs text-red-500 hover:text-red-700 font-bold hover:underline flex items-center gap-1"
+                        onClick={() => setConfirmRemoveAllBatch(true)}
+                        className="text-xs text-red-500 hover:text-red-700 font-bold hover:underline flex items-center gap-1 cursor-pointer"
                       >
                         <span className="material-symbols-outlined text-[14px]">delete_sweep</span>
                         <span>Remove All</span>
                       </button>
+                    )}
+                    {onRemoveAllBatchActivities && confirmRemoveAllBatch && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRemoveAllBatchActivities();
+                            setConfirmRemoveAllBatch(false);
+                            setShowBatchAiDropdown(false);
+                            zenAudio.playChime();
+                          }}
+                          className="px-2 py-1 rounded-md text-[11px] font-bold bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveAllBatch(false)}
+                          className="px-2 py-1 rounded-md text-[11px] font-semibold bg-black/[0.06] dark:bg-white/[0.08] text-[#444748] dark:text-[#d1d5db] hover:bg-black/[0.1] transition-colors cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     )}
                   </div>
 

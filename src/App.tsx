@@ -1166,6 +1166,9 @@ export default function App() {
     setTasks((prev) => prev.filter((t) => !t.isBatchAi));
     if (idsToDelete.length > 0) {
       persistActivityChanges([], idsToDelete);
+      setStatusBanner(
+        `Removed all ${idsToDelete.length} batch AI ${idsToDelete.length === 1 ? 'activity' : 'activities'}.`
+      );
     }
   };
 

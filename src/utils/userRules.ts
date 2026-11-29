@@ -297,15 +297,55 @@ function parseDateExpression(
   return {};
 }
 
+const NON_TARGET_WORDS = new Set([
+  'i',
+  "i'm",
+  'im',
+  'i am',
+  'we',
+  "we're",
+  'you',
+  'they',
+  'it',
+  'there',
+  'please',
+  'sorry',
+  'note',
+  'actually',
+  'currently',
+  'this week',
+  'current week',
+  'next week',
+  'day',
+  'days',
+  'two days',
+  '2 days',
+  'three days',
+  '3 days',
+  'those days',
+  'these days',
+  'on',
+  'in',
+  'for',
+  'during',
+  'also',
+  'and',
+  'but',
+  'that',
+  'which',
+]);
+
 function inferTargetFromPrefix(prefixText: string, defaultTarget?: string): string | undefined {
   const cleaned = prefixText
     .trim()
     .toLowerCase()
+    .replace(/^(?:and|but|so|also|please|note that|currently|for now)\s+/i, '')
     .replace(/^(all\s+of\s+|all\s+|my\s+|the\s+)/, '')
-    .replace(/\b(are|is|will|should|must|can|do|does|did|have|has)\b.*$/i, '')
+    .replace(/\b(are|is|am|were|was|will|would|should|must|can|cannot|can't|couldn't|do|does|did|have|has|aren't|isn't)\b.*$/i, '')
+    .replace(/[,:;]+$/, '')
     .trim();
 
-  if (!cleaned) return defaultTarget;
+  if (!cleaned || NON_TARGET_WORDS.has(cleaned)) return defaultTarget;
   if (/\b(everything|anything|all activities|all events|all tasks|schedule|nothing)\b/.test(cleaned)) {
     return 'all';
   }
@@ -314,7 +354,7 @@ function inferTargetFromPrefix(prefixText: string, defaultTarget?: string): stri
   }
   // Short clean activity phrase (<= 4 words)
   const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length >= 1 && words.length <= 4) {
+  if (words.length >= 1 && words.length <= 4 && !words.every((w) => NON_TARGET_WORDS.has(w))) {
     return words.join(' ');
   }
   return defaultTarget;
@@ -381,11 +421,16 @@ export function extractUserRulesDeterministic(
   const rawJoined = textArray.map((t) => (t || '').trim()).filter(Boolean);
   if (rawJoined.length === 0) return { rules: [], unclearQuestions: [] };
 
-  // Split into sentence-level clauses
+  // Split into sentence-level clauses, plus commas introducing a new rule trigger
   const clauses: string[] = [];
   rawJoined.forEach((txt) => {
     txt
       .split(/(?<=[.!?\n;])\s+|\n+|;+/)
+      .flatMap((seg) =>
+        seg.split(
+          /,\s+(?=(?:not\s|never\s|no\s|nothing\s|skip\s|avoid\s|except\s|only\s|until\s|finish|end|start|from\s|after\s|before\s|between\s|for\s|every\s|unavailable|can'?t\s|cannot\s|don'?t\s|do\s+not\s|should\s+not\s))/i
+        )
+      )
       .map((s) => s.trim().replace(/[.!?]+$/, '').trim())
       .filter(Boolean)
       .forEach((c) => clauses.push(c));
@@ -394,6 +439,8 @@ export function extractUserRulesDeterministic(
   clauses.forEach((clause, idx) => {
     const lower = clause.toLowerCase();
     let matchedAnything = false;
+    let matchedExcludedDate = false;
+    let matchedIncludedDays = false;
 
     // 0. Detect explicit vague/ambiguous phrases first (Step 4: Ask, never guess)
     if (
@@ -502,6 +549,7 @@ export function extractUserRulesDeterministic(
         rule.summary = summarizeRule(rule);
         rules.push(rule);
         matchedAnything = true;
+        matchedExcludedDate = true;
       }
     }
 
@@ -524,6 +572,7 @@ export function extractUserRulesDeterministic(
         rule.summary = summarizeRule(rule);
         rules.push(rule);
         matchedAnything = true;
+        matchedIncludedDays = true;
       }
     } else if (/\bonly\b/i.test(lower) && !/\bonly\s+this\s+week\b/i.test(lower)) {
       // e.g. "on Tuesdays and Thursdays only"
@@ -542,17 +591,34 @@ export function extractUserRulesDeterministic(
         rule.summary = summarizeRule(rule);
         rules.push(rule);
         matchedAnything = true;
+        matchedIncludedDays = true;
       }
     }
 
-    // 5. Check Excluded Days ("not on Fridays", "never on Sundays", "skip Saturdays", "no classes on Wednesday")
+    // 5. Check Excluded Days (forward: "not on Fridays", "can't do Fri/Sat", "no gym on Friday", "unavailable on Mon",
+    //    or backward: "Friday and Saturday aren't available" / "Fri and Sat not available")
     const exclDaysTrigger = clause.match(
-      /^(.*?)\b(?:not\s+on|never\s+on|avoid|except(?:\s+on)?|off\s+on|no\s+.*?\s+on|skip)\s+(.+)$/i
+      /^(.*?)\b(?:not\s+available(?:\s+on)?|unavailable(?:\s+on)?|can'?t\s+(?:do|add|be\s+added)?(?:\s+on)?|cannot\s+(?:do|add|be\s+added)?(?:\s+on)?|don'?t\s+(?:add|schedule|put|include)(?:\s+([a-z0-9\s&-]{1,30}?))?\s+on|don'?t\s+(?:add|schedule|put|include)|do\s+not\s+(?:add|schedule|put|include)(?:\s+([a-z0-9\s&-]{1,30}?))?\s+on|do\s+not\s+(?:add|schedule|put|include)|should\s+not\s+(?:be\s+added|add)(?:\s+on)?|not\s+on|never\s+on|avoid|except(?:\s+on)?|off\s+on|no\s+([a-z0-9\s&-]{1,30}?)\s+on|nothing\s+on|busy(?:\s+on)?|blocked(?:\s+on)?|skip)\s+(.+)$/i
     );
-    if (exclDaysTrigger && !matchedAnything) {
-      const days = extractDaysFromText(exclDaysTrigger[2]);
+    const exclDaysBackward = !exclDaysTrigger
+      ? clause.match(
+          /^(.*?\b(?:mon|monday|tue|tues|tuesday|wed|wednesday|thu|thur|thurs|thursday|fri|friday|sat|saturday|sun|sunday|weekends?|weekdays?)\b.*?)\s+(?:is|are|am|'re|'m)?\s*(?:not\s+available|aren't\s+available|isn't\s+available|unavailable|blocked|busy|not\s+possible|off|excluded|cannot(?:\s+be\s+added)?|can't(?:\s+be\s+added)?)\b/i
+        )
+      : null;
+
+    if (!matchedExcludedDate && !matchedIncludedDays && (exclDaysTrigger || exclDaysBackward)) {
+      const daysSource = exclDaysTrigger ? exclDaysTrigger[5] : exclDaysBackward![1];
+      const days = extractDaysFromText(daysSource);
       if (days.length > 0) {
-        const target = inferTargetFromPrefix(exclDaysTrigger[1], context?.targetHint || 'all');
+        let prefix = exclDaysTrigger
+          ? exclDaysTrigger[1] || exclDaysTrigger[2] || exclDaysTrigger[3] || exclDaysTrigger[4] || ''
+          : '';
+        if (!exclDaysTrigger && exclDaysBackward) {
+          prefix = exclDaysBackward[1].split(
+            /\b(?:mon|tue|wed|thu|fri|sat|sun|weekend|weekday)/i
+          )[0];
+        }
+        const target = inferTargetFromPrefix(prefix, context?.targetHint || 'all');
         const rule: UserRuleSpec = {
           id: `rule-exdays-${idx}-${rules.length}`,
           sourceText: clause,

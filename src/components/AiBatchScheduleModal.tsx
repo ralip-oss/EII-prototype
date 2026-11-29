@@ -7,6 +7,7 @@ import {
   getRealToday,
   getTaskColor,
   getTodayDayId,
+  getWeekDays,
 } from '../utils/dateUtils';
 import {
   UnclearInstructionItem,
@@ -29,6 +30,20 @@ interface UnplacedActivityItem {
   title: string;
   reason?: string;
   alternatives: UnplacedAlternative[];
+}
+
+interface DeferredWarningItem {
+  title: string;
+  requestedFrequency: number;
+  currentWeekFitCount: number;
+  reason: string;
+  warningMessage: string;
+  nextWeekSessions: {
+    dayId: string;
+    dateKey: string;
+    time: string;
+    endTime: string;
+  }[];
 }
 
 interface AiBatchScheduleModalProps {
@@ -72,6 +87,8 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   const [aiReasoning, setAiReasoning] = useState('');
   const [proposedActivities, setProposedActivities] = useState<any[]>([]);
   const [unplacedActivities, setUnplacedActivities] = useState<UnplacedActivityItem[]>([]);
+  const [deferredWarnings, setDeferredWarnings] = useState<DeferredWarningItem[]>([]);
+  const [reviewWeekTab, setReviewWeekTab] = useState<'this-week' | 'next-week'>('this-week');
   const [errorMsg, setErrorMsg] = useState('');
   const [reviewViewMode, setReviewViewMode] = useState<'full-week' | 'by-group'>('full-week');
 
@@ -81,6 +98,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
   // User refinement changes box
   const [refinementText, setRefinementText] = useState('');
   const [showActiveBatchList, setShowActiveBatchList] = useState(false);
+  const [confirmRemoveAllBatch, setConfirmRemoveAllBatch] = useState(false);
 
   // User-priority extracted rules confirmation & enforcement state
   const [confirmedRules, setConfirmedRules] = useState<UserRuleSpec[]>([]);
@@ -113,10 +131,13 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
       setActivities([]);
       setProposedActivities([]);
       setUnplacedActivities([]);
+      setDeferredWarnings([]);
+      setReviewWeekTab('this-week');
       setRefinementText('');
       setErrorMsg('');
       setExpandedActivities({});
       setShowActiveBatchList(false);
+      setConfirmRemoveAllBatch(false);
       setConfirmedRules([]);
       setPendingRuleBundle(null);
       setRuleSummaryLine('');
@@ -124,14 +145,25 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     }
   }, [isOpen]);
 
+  // Always anchor Batch AI scheduling to real current day/week, never the viewed calendar week
+  const realTodayDateKey = useMemo(() => formatDateKey(getRealToday()), [isOpen]);
+  const realTodayId = useMemo(() => getTodayDayId(), [isOpen]);
+  const currentRealWeekDays = useMemo(() => getWeekDays(getRealToday(), 0), [isOpen]);
+  const nextRealWeekDays = useMemo(() => getWeekDays(getRealToday(), 1), [isOpen]);
+
   const existingBatchActivities = useMemo(
     () => existingActivities.filter((t) => t.isBatchAi),
     [existingActivities]
   );
 
-  const expandedExistingActivities = useMemo(
-    () => expandTasksForDays(existingActivities, weekDays),
-    [existingActivities, weekDays]
+  const expandedCurrentWeekExisting = useMemo(
+    () => expandTasksForDays(existingActivities, currentRealWeekDays),
+    [existingActivities, currentRealWeekDays]
+  );
+
+  const expandedNextWeekExisting = useMemo(
+    () => expandTasksForDays(existingActivities, nextRealWeekDays),
+    [existingActivities, nextRealWeekDays]
   );
 
   const handleAddActivityFromInput = (e?: React.FormEvent) => {
@@ -159,7 +191,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
         defaultPref = 'custom';
         earliest = '08:00';
         latest = '18:30';
-        defaultDesc = 'Plan requires gym sessions between 08:00 and 18:30. Prefer alternate days with rest.';
+        defaultDesc = 'Prefer alternate days with rest.';
       } else if (lower.includes('guitar') || lower.includes('music') || lower.includes('piano')) {
         defaultFreq = 4;
         defaultDur = '45m';
@@ -242,9 +274,9 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     setUnfollowableWarnings([]);
 
     try {
-      const todayId = getTodayDayId();
       const payload = {
-        currentDayId: todayId,
+        currentDayId: realTodayId,
+        todayDateKey: realTodayDateKey,
         confirmedRules: rulesToEnforce,
         activities: activities.map((a) => ({
           title: a.title,
@@ -267,7 +299,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               : a.latestHour,
           description: a.description,
         })),
-        existingActivities: expandedExistingActivities.map((t) => ({
+        existingActivities: expandedCurrentWeekExisting.map((t) => ({
           id: t.id,
           title: t.title,
           dayId: t.dayId,
@@ -278,10 +310,26 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
           locked: Boolean(t.locked),
           category: t.category,
         })),
-        weekDays: weekDays.map((w) => ({
+        weekDays: currentRealWeekDays.map((w) => ({
           dayId: w.dayId,
           dayName: w.dayName,
           dateKey: w.dateKey,
+        })),
+        nextWeekDays: nextRealWeekDays.map((w) => ({
+          dayId: w.dayId,
+          dayName: w.dayName,
+          dateKey: w.dateKey,
+        })),
+        nextWeekExistingActivities: expandedNextWeekExisting.map((t) => ({
+          id: t.id,
+          title: t.title,
+          dayId: t.dayId,
+          dateKey: t.dateKey,
+          time: t.time,
+          duration: t.duration,
+          endTime: t.endTime,
+          locked: Boolean(t.locked),
+          category: t.category,
         })),
       };
 
@@ -293,13 +341,30 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
 
       const data = await res.json();
       const unplaced = Array.isArray(data.unplacedActivities) ? data.unplacedActivities : [];
-      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0 || data.ruleReport) {
+      const deferred: DeferredWarningItem[] = Array.isArray(data.deferredToNextWeek)
+        ? data.deferredToNextWeek
+        : [];
+      if (
+        (data.scheduledActivities && data.scheduledActivities.length > 0) ||
+        unplaced.length > 0 ||
+        deferred.length > 0 ||
+        data.ruleReport
+      ) {
         const verified = validateZeroRuleViolations(data.scheduledActivities || [], rulesToEnforce, {
-          defaultAnchorDateKey: weekDays[0]?.dateKey,
+          defaultAnchorDateKey: realTodayDateKey,
         });
+        const currentWeekKeys = new Set(currentRealWeekDays.map((d) => d.dateKey));
+        const hasThisWeek = verified.acceptedTasks.some(
+          (t) => !t.dateKey || currentWeekKeys.has(t.dateKey)
+        );
+        const hasNextWeek = verified.acceptedTasks.some((t) =>
+          Boolean(t.dateKey && !currentWeekKeys.has(t.dateKey))
+        );
         setConfirmedRules(rulesToEnforce);
         setProposedActivities(verified.acceptedTasks);
         setUnplacedActivities(unplaced);
+        setDeferredWarnings(deferred);
+        setReviewWeekTab(!hasThisWeek && hasNextWeek ? 'next-week' : 'this-week');
         setRuleSummaryLine(data.ruleReport?.summaryLine || verified.summaryLine || '');
         setUnfollowableWarnings(
           data.ruleReport?.unfollowableInstructions || verified.unfollowableInstructions || []
@@ -375,9 +440,9 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     setErrorMsg('');
 
     try {
-      const todayId = getTodayDayId();
       const payload = {
-        currentDayId: todayId,
+        currentDayId: realTodayId,
+        todayDateKey: realTodayDateKey,
         confirmedRules: rulesToEnforce,
         activities: activities.map((a) => ({
           title: a.title,
@@ -400,7 +465,7 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               : a.latestHour,
           description: a.description,
         })),
-        existingActivities: expandedExistingActivities.map((t) => ({
+        existingActivities: expandedCurrentWeekExisting.map((t) => ({
           id: t.id,
           title: t.title,
           dayId: t.dayId,
@@ -411,10 +476,26 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
           locked: Boolean(t.locked),
           category: t.category,
         })),
-        weekDays: weekDays.map((w) => ({
+        weekDays: currentRealWeekDays.map((w) => ({
           dayId: w.dayId,
           dayName: w.dayName,
           dateKey: w.dateKey,
+        })),
+        nextWeekDays: nextRealWeekDays.map((w) => ({
+          dayId: w.dayId,
+          dayName: w.dayName,
+          dateKey: w.dateKey,
+        })),
+        nextWeekExistingActivities: expandedNextWeekExisting.map((t) => ({
+          id: t.id,
+          title: t.title,
+          dayId: t.dayId,
+          dateKey: t.dateKey,
+          time: t.time,
+          duration: t.duration,
+          endTime: t.endTime,
+          locked: Boolean(t.locked),
+          category: t.category,
         })),
         refinementFeedback: refinementText,
         previousProposal: proposedActivities,
@@ -428,13 +509,30 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
 
       const data = await res.json();
       const unplaced = Array.isArray(data.unplacedActivities) ? data.unplacedActivities : [];
-      if ((data.scheduledActivities && data.scheduledActivities.length > 0) || unplaced.length > 0 || data.ruleReport) {
+      const deferred: DeferredWarningItem[] = Array.isArray(data.deferredToNextWeek)
+        ? data.deferredToNextWeek
+        : [];
+      if (
+        (data.scheduledActivities && data.scheduledActivities.length > 0) ||
+        unplaced.length > 0 ||
+        deferred.length > 0 ||
+        data.ruleReport
+      ) {
         const verified = validateZeroRuleViolations(data.scheduledActivities || [], rulesToEnforce, {
-          defaultAnchorDateKey: weekDays[0]?.dateKey,
+          defaultAnchorDateKey: realTodayDateKey,
         });
+        const currentWeekKeys = new Set(currentRealWeekDays.map((d) => d.dateKey));
+        const hasThisWeek = verified.acceptedTasks.some(
+          (t) => !t.dateKey || currentWeekKeys.has(t.dateKey)
+        );
+        const hasNextWeek = verified.acceptedTasks.some((t) =>
+          Boolean(t.dateKey && !currentWeekKeys.has(t.dateKey))
+        );
         setConfirmedRules(rulesToEnforce);
         setProposedActivities(verified.acceptedTasks);
         setUnplacedActivities(unplaced);
+        setDeferredWarnings(deferred);
+        setReviewWeekTab(!hasThisWeek && hasNextWeek ? 'next-week' : 'this-week');
         setRuleSummaryLine(data.ruleReport?.summaryLine || verified.summaryLine || '');
         setUnfollowableWarnings(
           data.ruleReport?.unfollowableInstructions || verified.unfollowableInstructions || []
@@ -547,7 +645,9 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     const matchingCfg = activities.find(
       (a) => a.title.trim().toLowerCase() === item.title.trim().toLowerCase()
     );
-    const matchedDay = weekDays.find((d) => d.dayId === alt.dayId);
+    const matchedDay = [...currentRealWeekDays, ...nextRealWeekDays].find((d) =>
+      alt.dateKey ? d.dateKey === alt.dateKey : d.dayId === alt.dayId
+    );
 
     setProposedActivities((prev) => [
       ...prev,
@@ -613,10 +713,17 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
     });
 
     const verified = validateZeroRuleViolations(rawNewActivities, confirmedRules, {
-      defaultAnchorDateKey: weekDays[0]?.dateKey,
+      defaultAnchorDateKey: realTodayDateKey,
     });
 
-    onAddBatchActivities(verified.acceptedTasks, verified.summaryLine || ruleSummaryLine);
+    const baseSummary = verified.summaryLine || ruleSummaryLine;
+    const deferNotice =
+      deferredWarnings.length > 0
+        ? deferredWarnings.map((d) => d.warningMessage).join(' ')
+        : '';
+    const combinedSummary = [deferNotice, baseSummary].filter(Boolean).join(' ');
+
+    onAddBatchActivities(verified.acceptedTasks, combinedSummary || undefined);
     zenAudio.playChime();
     onClose();
   };
@@ -693,20 +800,37 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                         </span>
                       </button>
 
-                      {onRemoveAllBatchActivities && (
+                      {onRemoveAllBatchActivities && !confirmRemoveAllBatch && (
                         <button
                           type="button"
-                          onClick={() => {
-                            if (window.confirm('Remove all batch AI activities from your schedule?')) {
-                              onRemoveAllBatchActivities();
-                              zenAudio.playChime();
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded-lg text-xs font-semibold text-red-600 dark:text-red-400 bg-red-500/10 hover:bg-red-500/20 transition-colors flex items-center gap-1"
+                          onClick={() => setConfirmRemoveAllBatch(true)}
+                          className="px-2.5 py-1 rounded-lg text-xs font-semibold text-red-600 dark:text-red-400 bg-red-500/10 hover:bg-red-500/20 transition-colors flex items-center gap-1 cursor-pointer"
                         >
                           <span className="material-symbols-outlined text-[14px]">delete_sweep</span>
                           <span>Remove All</span>
                         </button>
+                      )}
+                      {onRemoveAllBatchActivities && confirmRemoveAllBatch && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRemoveAllBatchActivities();
+                              setConfirmRemoveAllBatch(false);
+                              zenAudio.playChime();
+                            }}
+                            className="px-2.5 py-1 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer"
+                          >
+                            Confirm Remove All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveAllBatch(false)}
+                            className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-black/[0.06] dark:bg-white/[0.08] text-[#444748] dark:text-[#d1d5db] hover:bg-black/[0.1] transition-colors cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -838,10 +962,12 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
           {/* STEP 2: CONFIGURE FREQUENCY, CUSTOM DURATION & SPECIFIC HOURS */}
           {step === 'configure' && (
             <div className="flex flex-col gap-5">
-              <div className="bg-[#2e4faa]/10 p-3 rounded-xl border border-[#2e4faa]/20 text-xs text-[#2e4faa] dark:text-[#7d9eff] flex items-center justify-between">
-                <span>Activities are scheduled starting from today forward through the end of the week.</span>
-                <span className="font-semibold uppercase text-[10px] tracking-wider bg-[#2e4faa]/20 px-2 py-0.5 rounded">
-                  Today: {getTodayDayId().toUpperCase()}
+              <div className="bg-[#2e4faa]/10 p-3 rounded-xl border border-[#2e4faa]/20 text-xs text-[#2e4faa] dark:text-[#7d9eff] flex items-center justify-between gap-2">
+                <span>
+                  Activities are scheduled from real today ({realTodayDateKey}) forward, regardless of which calendar week you are viewing.
+                </span>
+                <span className="font-semibold uppercase text-[10px] tracking-wider bg-[#2e4faa]/20 px-2 py-0.5 rounded shrink-0">
+                  Today: {realTodayId.toUpperCase()} ({realTodayDateKey})
                 </span>
               </div>
 
@@ -1251,6 +1377,51 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                 </div>
               )}
 
+              {/* Deferred to Next Week Warning Banner (when current week cannot fit full requested frequency) */}
+              {deferredWarnings.length > 0 && (
+                <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/35 flex flex-col gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <span className="material-symbols-outlined text-[20px] text-amber-600 dark:text-amber-400 shrink-0 mt-0.5">
+                      event_upcoming
+                    </span>
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                        {deferredWarnings.length === 1
+                          ? '1 activity could not fit completely in the current week — arranged starting next week'
+                          : `${deferredWarnings.length} activities could not fit completely in the current week — arranged starting next week`}
+                      </span>
+                      <span className="text-[11px] text-amber-800 dark:text-amber-300">
+                        Nothing was added to the current week for partial sessions. Next week holds the full frequency cleanly:
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {deferredWarnings.map((dw, idx) => (
+                      <div
+                        key={`${dw.title}-${idx}`}
+                        className="p-3 rounded-lg bg-white dark:bg-[#18191d] border border-amber-500/25 flex flex-col gap-1.5"
+                      >
+                        <p className="text-xs font-semibold text-[#1b1c19] dark:text-white leading-relaxed">
+                          {dw.warningMessage}
+                        </p>
+                        {dw.nextWeekSessions && dw.nextWeekSessions.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {dw.nextWeekSessions.map((ns, nIdx) => (
+                              <span
+                                key={nIdx}
+                                className="px-2 py-0.5 rounded bg-[#2e4faa]/10 text-[#2e4faa] dark:text-[#7d9eff] text-[10px] font-mono font-semibold"
+                              >
+                                {ns.dayId.toUpperCase()} ({ns.dateKey}) {ns.time}–{ns.endTime}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Unplaced Activities Warning + 3 Closest Alternatives */}
               {unplacedActivities.length > 0 && (
                 <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col gap-3">
@@ -1311,28 +1482,72 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               )}
 
               {/* WEEKLY PLAN VISUAL MOCKUP */}
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[#1b1c19] dark:text-white flex items-center gap-1.5">
-                    <span className="material-symbols-outlined text-[16px] text-[#2e4faa]">calendar_view_week</span>
-                    Weekly Plan Mockup (Preview)
-                  </span>
-                  <span className="text-[11px] text-[#747878] dark:text-[#a1a1aa]">
-                    Previewing {proposedActivities.length} newly arranged sessions
-                  </span>
-                </div>
+              {(() => {
+                const currentWeekDateSet = new Set(currentRealWeekDays.map((d) => d.dateKey));
+                const nextWeekDateSet = new Set(nextRealWeekDays.map((d) => d.dateKey));
+                const thisWeekCount = proposedActivities.filter(
+                  (a) => !a.dateKey || currentWeekDateSet.has(a.dateKey)
+                ).length;
+                const nextWeekCount = proposedActivities.filter((a) =>
+                  Boolean(a.dateKey && nextWeekDateSet.has(a.dateKey))
+                ).length;
+                const displayedWeekDays =
+                  reviewWeekTab === 'next-week' ? nextRealWeekDays : currentRealWeekDays;
+                const displayedExisting =
+                  reviewWeekTab === 'next-week'
+                    ? expandedNextWeekExisting
+                    : expandedCurrentWeekExisting;
 
-                <div className="p-3 bg-[#f5f3ee]/80 dark:bg-[#202126]/80 rounded-xl border border-black/[0.05] dark:border-white/[0.06] overflow-x-auto">
-                  <div className="grid grid-cols-7 gap-2 min-w-[620px]">
-                    {weekDays.map((day) => {
-                      const todayId = getTodayDayId();
-                      const dayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(day.dayId);
-                      const todayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(todayId);
-                      const isPast = todayIdx !== -1 && dayIdx < todayIdx;
-                      const isToday = day.dayId === todayId;
+                return (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-xs font-semibold text-[#1b1c19] dark:text-white flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[16px] text-[#2e4faa]">calendar_view_week</span>
+                        Weekly Plan Mockup ({reviewWeekTab === 'next-week' ? 'Next Week' : 'This Week'})
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1 p-0.5 rounded-lg bg-black/[0.04] dark:bg-white/[0.06]">
+                          <button
+                            type="button"
+                            onClick={() => setReviewWeekTab('this-week')}
+                            className={`px-2 py-1 rounded-md text-[10px] font-semibold transition-all ${
+                              reviewWeekTab === 'this-week'
+                                ? 'bg-white dark:bg-[#18191d] text-[#1b1c19] dark:text-white shadow-2xs'
+                                : 'text-[#444748] dark:text-[#a1a1aa]'
+                            }`}
+                          >
+                            This Week ({thisWeekCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setReviewWeekTab('next-week')}
+                            className={`px-2 py-1 rounded-md text-[10px] font-semibold transition-all ${
+                              reviewWeekTab === 'next-week'
+                                ? 'bg-white dark:bg-[#18191d] text-[#1b1c19] dark:text-white shadow-2xs'
+                                : 'text-[#444748] dark:text-[#a1a1aa]'
+                            }`}
+                          >
+                            Next Week ({nextWeekCount})
+                          </button>
+                        </div>
+                        <span className="text-[11px] text-[#747878] dark:text-[#a1a1aa]">
+                          {proposedActivities.length} total arranged
+                        </span>
+                      </div>
+                    </div>
 
-                      const dayProposed = proposedActivities.filter((a) => a.dayId === day.dayId);
-                      const dayExisting = expandedExistingActivities.filter((a) => a.dayId === day.dayId);
+                    <div className="p-3 bg-[#f5f3ee]/80 dark:bg-[#202126]/80 rounded-xl border border-black/[0.05] dark:border-white/[0.06] overflow-x-auto">
+                      <div className="grid grid-cols-7 gap-2 min-w-[620px]">
+                        {displayedWeekDays.map((day) => {
+                          const isPast = day.dateKey < realTodayDateKey;
+                          const isToday = day.dateKey === realTodayDateKey;
+
+                          const dayProposed = proposedActivities.filter((a) =>
+                            a.dateKey ? a.dateKey === day.dateKey : a.dayId === day.dayId
+                          );
+                          const dayExisting = displayedExisting.filter(
+                            (a) => a.dateKey === day.dateKey
+                          );
 
                       return (
                         <div
@@ -1426,9 +1641,11 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                         </div>
                       );
                     })}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* View Switcher: Complete 7-Day Week vs Grouped by Activity */}
               <div className="flex flex-col gap-3">
@@ -1481,15 +1698,18 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                     </div>
 
                     <div className="flex flex-col gap-2">
-                      {weekDays.map((day) => {
-                        const todayId = getTodayDayId();
-                        const dayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(day.dayId);
-                        const todayIdx = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].indexOf(todayId);
-                        const isPast = todayIdx !== -1 && dayIdx < todayIdx;
-                        const isToday = day.dayId === todayId;
+                      {(reviewWeekTab === 'next-week' ? nextRealWeekDays : currentRealWeekDays).map((day) => {
+                        const isPast = day.dateKey < realTodayDateKey;
+                        const isToday = day.dateKey === realTodayDateKey;
+                        const activeExisting =
+                          reviewWeekTab === 'next-week'
+                            ? expandedNextWeekExisting
+                            : expandedCurrentWeekExisting;
 
-                        const dayExisting = expandedExistingActivities.filter((a) => a.dayId === day.dayId);
-                        const dayProposed = proposedActivities.filter((a) => a.dayId === day.dayId);
+                        const dayExisting = activeExisting.filter((a) => a.dateKey === day.dateKey);
+                        const dayProposed = proposedActivities.filter((a) =>
+                          a.dateKey ? a.dateKey === day.dateKey : a.dayId === day.dayId
+                        );
 
                         // Combine and sort chronologically by time
                         const combined = [
@@ -1586,7 +1806,11 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                                           type="button"
                                           onClick={() => {
                                             const matchIdx = proposedActivities.findIndex(
-                                              (p) => p.dayId === item.dayId && p.time === item.time && p.title === item.title
+                                              (p) =>
+                                                (p.dateKey || '') === (item.dateKey || '') &&
+                                                p.dayId === item.dayId &&
+                                                p.time === item.time &&
+                                                p.title === item.title
                                             );
                                             if (matchIdx !== -1) {
                                               handleRemoveProposedSession(matchIdx);
@@ -1675,7 +1899,9 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 {group.items.map((session, sIdx) => {
-                                  const matchedDay = weekDays.find((d) => d.dayId === session.dayId);
+                                  const matchedDay = [...currentRealWeekDays, ...nextRealWeekDays].find((d) =>
+                                    session.dateKey ? d.dateKey === session.dateKey : d.dayId === session.dayId
+                                  );
                                   const dayStr = matchedDay ? matchedDay.fullDateStr : session.dayId.toUpperCase();
 
                                   return (
@@ -1843,8 +2069,9 @@ export const AiBatchScheduleModal: React.FC<AiBatchScheduleModalProps> = ({
               </button>
               <button
                 type="button"
+                disabled={proposedActivities.length === 0}
                 onClick={handleAcceptSchedule}
-                className="px-5 py-2.5 rounded-xl bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] font-headline font-semibold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5"
+                className="px-5 py-2.5 rounded-xl bg-[#1b1c19] dark:bg-white text-white dark:text-[#1b1c19] font-headline font-semibold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <span className="material-symbols-outlined text-[16px]">check</span>
                 <span>Confirm & Add All to Schedule</span>
