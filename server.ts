@@ -91,6 +91,8 @@ function minutesToHhmm(mins: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+const SCHEDULING_MODELS = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
+
 interface ScheduleValidationResult {
   valid: boolean;
   errors: string[];
@@ -107,6 +109,7 @@ function validateScheduleInCode(
     nextWeekDays?: WeekDaySummary[];
     nextWeekExisting?: ExistingActivitySummary[];
     todayDateKey?: string;
+    skipFrequencyCheck?: boolean;
   }
 ): ScheduleValidationResult {
   const errors: string[] = [];
@@ -200,7 +203,7 @@ function validateScheduleInCode(
 
   // Enforce NO partial placement in the current week: if an activity wants N times/week,
   // either all N sessions fit in the current week OR 0 sessions go into the current week.
-  if (currentWeekDateKeys.size > 0) {
+  if (!options?.skipFrequencyCheck && currentWeekDateKeys.size > 0) {
     const curWeekSessionsByTitle = new Map<string, Set<string>>();
     proposed.forEach((p) => {
       if (p.dateKey && !currentWeekDateKeys.has(p.dateKey)) return;
@@ -489,7 +492,6 @@ Apply requested changes while obeying all user rules, completeness, Rules 1–7,
     : ''
 }`;
 
-    const SCHEDULING_MODELS = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
     let scheduledResults: any[] = [];
     let unplacedActivities: any[] = [];
     let reasoning = 'Activities arranged in free slots around locked blocks with transition buffers and balanced daily load.';
@@ -1112,14 +1114,15 @@ function fallbackSmartScheduler(
   confirmedRules: UserRuleSpec[] = [],
   nextWeekDays: WeekDaySummary[] = [],
   nextWeekExisting: ExistingActivitySummary[] = [],
-  todayDateKey?: string
+  todayDateKey?: string,
+  options?: { bufferMins?: number }
 ): {
   scheduledActivities: any[];
   unplacedActivities: any[];
   deferredToNextWeek: DeferredActivityNotice[];
   reasoning: string;
 } {
-  const BUFFER_MINS = 15; // Rule 4: 10-15 min transition buffer
+  const BUFFER_MINS = options?.bufferMins !== undefined ? Math.max(0, options.bufferMins) : 15; // Rule 4: 10-15 min transition buffer (or custom)
   const results: any[] = [];
   const unplacedActivities: any[] = [];
   const deferredToNextWeek: DeferredActivityNotice[] = [];
@@ -1338,16 +1341,19 @@ function fallbackSmartScheduler(
     });
 
     for (const s of candidates) {
-      if (canPlaceOnDayMap(busyMap, dayId, s, s + durMins, true, allowMealOrSleep)) {
+      if (canPlaceOnDayMap(busyMap, dayId, s, s + durMins, BUFFER_MINS > 0, allowMealOrSleep)) {
         return { start: s, end: s + durMins };
       }
     }
-    for (const s of candidates) {
-      const e = s + durMins;
-      if (isMealOrSleepTime(s, e, allowMealOrSleep)) continue;
-      const busyList = busyMap[dayId] || [];
-      const blocked = busyList.some((b) => s < b.end + 10 && b.start - 10 < e);
-      if (!blocked) return { start: s, end: e };
+    if (BUFFER_MINS > 0) {
+      const minRelaxedBuf = Math.min(10, BUFFER_MINS);
+      for (const s of candidates) {
+        const e = s + durMins;
+        if (isMealOrSleepTime(s, e, allowMealOrSleep)) continue;
+        const busyList = busyMap[dayId] || [];
+        const blocked = busyList.some((b) => s < b.end + minRelaxedBuf && b.start - minRelaxedBuf < e);
+        if (!blocked) return { start: s, end: e };
+      }
     }
     return null;
   };
@@ -1803,6 +1809,1207 @@ function fallbackSmartScheduler(
     reasoning: reasoningParts.join(' '),
   };
 }
+
+// ============================================================
+// RECALCULATE WEEK FEATURE (STEP 2 SERVER ENDPOINT)
+// ============================================================
+
+interface RecalculateChangeInput {
+  type: 'add_fixed' | 'cancel_event' | 'move_event' | 'unavailable' | 'other';
+  title?: string;
+  dayId?: string;
+  dateKey?: string;
+  start?: string;
+  end?: string;
+  targetId?: string;
+  targetOccurrenceDateKey?: string;
+  notes?: string;
+}
+
+interface RecalculateTaskInput {
+  id: string;
+  title?: string;
+  dayId: string;
+  dateKey?: string;
+  occurrenceDateKey?: string;
+  locked?: boolean;
+  repeat?: string;
+  time: string;
+  endTime?: string;
+  duration?: string;
+  category?: string;
+  notes?: string;
+}
+
+interface RecalculateSlotRef {
+  dayId: string;
+  dateKey: string;
+  time: string;
+  endTime: string;
+  label?: string;
+}
+
+function occKeyForTask(t: { id: string; occurrenceDateKey?: string; dateKey?: string }): string {
+  return `${t.id}__${t.occurrenceDateKey || t.dateKey || ''}`;
+}
+
+function getTaskEndHhmm(t: { time: string; endTime?: string; duration?: string }): string {
+  if (t.endTime && hhmmToMinutes(t.endTime) > hhmmToMinutes(t.time)) {
+    return t.endTime;
+  }
+  const s = hhmmToMinutes(t.time || '09:00');
+  const dur = parseDurationToMinutes(t.duration);
+  return minutesToHhmm(Math.min(1439, s + dur));
+}
+
+function formatChangeOneLine(change: RecalculateChangeInput): string {
+  const dayLabel = change.dateKey || (change.dayId ? change.dayId.toUpperCase() : '');
+  const timeRange = change.start && change.end ? `${change.start}–${change.end}` : change.start || '';
+  switch (change.type) {
+    case 'add_fixed':
+      return `Added fixed event "${change.title || 'New Event'}" on ${dayLabel}${timeRange ? ` (${timeRange})` : ''}.`;
+    case 'cancel_event':
+      return `Cancelled "${change.title || 'Event'}"${dayLabel ? ` on ${dayLabel}` : ''}${change.start ? ` (${change.start})` : ''}.`;
+    case 'move_event':
+      return `Moved "${change.title || 'Event'}" to ${dayLabel}${timeRange ? ` (${timeRange})` : ''}.`;
+    case 'unavailable':
+      return `Marked ${dayLabel}${timeRange ? ` (${timeRange})` : ''} as unavailable.`;
+    case 'other':
+    default:
+      return change.title ? `Schedule change: ${change.title}.` : 'Recalculated schedule around your update.';
+  }
+}
+
+function runDeterministicRecalculation(params: {
+  change: RecalculateChangeInput;
+  priorities: Record<string, 'high' | 'normal' | 'low'>;
+  mustKeepSet: Set<string>;
+  policy: 'move_then_remove' | 'never_remove';
+  bufferMins: number;
+  activeRules: UserRuleSpec[];
+  eligibleWeekDays: WeekDaySummary[];
+  eligibleStartDayId: string;
+  eligibleStartDateKey: string;
+  eligibleTasks: RecalculateTaskInput[];
+}): {
+  reasoning: string;
+  moved: any[];
+  removed: any[];
+  unplaced: any[];
+} {
+  const {
+    change,
+    priorities,
+    mustKeepSet,
+    policy,
+    bufferMins,
+    activeRules,
+    eligibleWeekDays,
+    eligibleStartDayId,
+    eligibleStartDateKey,
+    eligibleTasks,
+  } = params;
+
+  const isMustKeep = (t: RecalculateTaskInput) =>
+    Boolean(t.locked) || mustKeepSet.has(t.id) || mustKeepSet.has(occKeyForTask(t));
+
+  const getPrioRank = (t: RecalculateTaskInput): number => {
+    const p = priorities[occKeyForTask(t)] || priorities[t.id] || (isMustKeep(t) ? 'high' : 'normal');
+    return p === 'high' ? 0 : p === 'normal' ? 1 : 2;
+  };
+
+  // Clone eligible tasks as working occurrences
+  let working: RecalculateTaskInput[] = eligibleTasks.map((t) => ({
+    ...t,
+    dateKey: t.occurrenceDateKey || t.dateKey || eligibleWeekDays.find((w) => w.dayId === t.dayId)?.dateKey || '',
+    endTime: getTaskEndHhmm(t),
+  }));
+
+  const unavailableBlocks: ExistingActivitySummary[] = [];
+  let primaryChangeTitle = change.title || 'Schedule change';
+  let changeAnchorId = '';
+  let changeAnchorDateKey = '';
+
+  const matchesChangeTarget = (t: RecalculateTaskInput): boolean => {
+    if (change.targetId && t.id === change.targetId) {
+      if (change.targetOccurrenceDateKey && (t.occurrenceDateKey || t.dateKey) !== change.targetOccurrenceDateKey) {
+        return false;
+      }
+      return true;
+    }
+    const normTitle = (change.title || '').trim().toLowerCase();
+    if (!normTitle) return false;
+    const sameTitle = (t.title || '').trim().toLowerCase() === normTitle;
+    const sameDay = !change.dateKey || (t.occurrenceDateKey || t.dateKey) === change.dateKey;
+    const sameStart = !change.start || t.time === change.start;
+    return sameTitle && sameDay && sameStart;
+  };
+
+  if (change.type === 'cancel_event') {
+    const targetIdx = working.findIndex((t) => !t.locked && matchesChangeTarget(t));
+    if (targetIdx !== -1) {
+      working.splice(targetIdx, 1);
+    }
+  } else if (change.type === 'move_event') {
+    const targetIdx = working.findIndex((t) => !t.locked && matchesChangeTarget(t));
+    if (targetIdx !== -1) {
+      const orig = working[targetIdx];
+      const targetDay =
+        eligibleWeekDays.find((w) => w.dateKey === change.dateKey) ||
+        eligibleWeekDays.find((w) => w.dayId === change.dayId) ||
+        eligibleWeekDays[0];
+      const dur = parseDurationToMinutes(orig.duration);
+      const newStart = change.start || orig.time;
+      const newEnd = change.end || minutesToHhmm(hhmmToMinutes(newStart) + dur);
+      working[targetIdx] = {
+        ...orig,
+        dayId: targetDay?.dayId || change.dayId || orig.dayId,
+        dateKey: targetDay?.dateKey || change.dateKey || orig.dateKey,
+        time: newStart,
+        endTime: newEnd,
+      };
+      changeAnchorId = orig.id;
+      changeAnchorDateKey = targetDay?.dateKey || change.dateKey || '';
+      primaryChangeTitle = orig.title || primaryChangeTitle;
+    }
+  } else if (change.type === 'add_fixed') {
+    const targetDay =
+      eligibleWeekDays.find((w) => w.dateKey === change.dateKey) ||
+      eligibleWeekDays.find((w) => w.dayId === change.dayId) ||
+      eligibleWeekDays[0];
+    if (targetDay) {
+      const fixedId = `recalc-fixed-${Date.now()}`;
+      const newStart = change.start || '09:00';
+      const newEnd = change.end || minutesToHhmm(hhmmToMinutes(newStart) + 60);
+      working.push({
+        id: fixedId,
+        title: change.title || 'Fixed Event',
+        dayId: targetDay.dayId,
+        dateKey: targetDay.dateKey,
+        occurrenceDateKey: targetDay.dateKey,
+        locked: true,
+        repeat: 'once',
+        time: newStart,
+        endTime: newEnd,
+        duration: `${Math.max(5, hhmmToMinutes(newEnd) - hhmmToMinutes(newStart))}m`,
+        category: 'Focus',
+      });
+      changeAnchorId = fixedId;
+      changeAnchorDateKey = targetDay.dateKey;
+      primaryChangeTitle = change.title || 'Fixed Event';
+    }
+  } else if (change.type === 'unavailable') {
+    const targetDay =
+      eligibleWeekDays.find((w) => w.dateKey === change.dateKey) ||
+      eligibleWeekDays.find((w) => w.dayId === change.dayId);
+    if (targetDay) {
+      unavailableBlocks.push({
+        id: '__unavailable_block__',
+        title: change.title || 'Unavailable Block',
+        dayId: targetDay.dayId,
+        dateKey: targetDay.dateKey,
+        time: change.start || '00:00',
+        endTime: change.end || '23:59',
+        locked: true,
+        category: 'Blocked',
+      });
+      primaryChangeTitle = change.title || `Unavailable (${targetDay.dayId.toUpperCase()} ${change.start || '00:00'}–${change.end || '23:59'})`;
+    }
+  }
+
+  const isChangeAnchor = (t: RecalculateTaskInput) =>
+    Boolean(changeAnchorId && t.id === changeAnchorId && (t.dateKey || '') === changeAnchorDateKey);
+
+  // Identify conflicts against fixed anchors, unavailable blocks, or new user rules
+  const anchorItems = [
+    ...working.filter((t) => isMustKeep(t) || isChangeAnchor(t)),
+    ...unavailableBlocks.map((u) => ({
+      ...u,
+      occurrenceDateKey: u.dateKey,
+    })),
+  ];
+
+  const conflicts: { task: RecalculateTaskInput; blockerTitle: string }[] = [];
+  const untouchedNonConflicting: RecalculateTaskInput[] = [];
+
+  for (const t of working) {
+    if (isMustKeep(t) || isChangeAnchor(t)) {
+      untouchedNonConflicting.push(t);
+      continue;
+    }
+
+    const tDate = t.dateKey || t.occurrenceDateKey || '';
+    const tStart = hhmmToMinutes(t.time);
+    const tEnd = hhmmToMinutes(getTaskEndHhmm(t));
+
+    // Check overlap or missed buffer with any anchor / unavailable block on same day
+    let blockerTitle = '';
+    for (const anch of anchorItems) {
+      const aDate = (anch as any).dateKey || '';
+      if (aDate && tDate ? aDate !== tDate : anch.dayId !== t.dayId) continue;
+      const aStart = hhmmToMinutes(anch.time);
+      const aEnd = hhmmToMinutes(getTaskEndHhmm(anch));
+      if (tStart < aEnd + bufferMins && aStart - bufferMins < tEnd) {
+        blockerTitle = anch.title || primaryChangeTitle;
+        break;
+      }
+    }
+
+    // Check active user rules (e.g. extra instructions from Q7)
+    if (!blockerTitle && activeRules.length > 0) {
+      const ruleCheck = validateZeroRuleViolations(
+        [
+          {
+            id: t.id,
+            title: t.title || 'Activity',
+            dayId: t.dayId as any,
+            dateKey: tDate,
+            time: t.time,
+            endTime: getTaskEndHhmm(t),
+            duration: t.duration,
+            repeat: (t.repeat as any) || 'once',
+            category: t.category,
+            notes: t.notes,
+            completed: false,
+            status: 'todo',
+          },
+        ],
+        activeRules,
+        { defaultAnchorDateKey: eligibleStartDateKey }
+      );
+      if (ruleCheck.removedItems.length > 0) {
+        blockerTitle = activeRules[0]?.summary || 'Extra instruction constraint';
+      }
+    }
+
+    if (blockerTitle) {
+      conflicts.push({ task: t, blockerTitle });
+    } else {
+      untouchedNonConflicting.push(t);
+    }
+  }
+
+  // Sort conflicts by priority: High (0) -> Normal (1) -> Low (2)
+  conflicts.sort((a, b) => getPrioRank(a.task) - getPrioRank(b.task));
+
+  const moved: any[] = [];
+  const removed: any[] = [];
+  const unplaced: any[] = [];
+
+  // Current placed schedule starts with untouchedNonConflicting + unavailableBlocks
+  let occupiedTasks: RecalculateTaskInput[] = [...untouchedNonConflicting];
+
+  const toExistingSummary = (items: RecalculateTaskInput[]): ExistingActivitySummary[] => [
+    ...items.map((it) => ({
+      id: it.id,
+      title: it.title || 'Activity',
+      dayId: it.dayId,
+      dateKey: it.dateKey || it.occurrenceDateKey,
+      time: it.time,
+      endTime: getTaskEndHhmm(it),
+      duration: it.duration,
+      locked: isMustKeep(it) || isChangeAnchor(it),
+      category: it.category,
+    })),
+    ...unavailableBlocks,
+  ];
+
+  const getAlternativesForTask = (
+    task: RecalculateTaskInput,
+    curOccupied: RecalculateTaskInput[]
+  ): RecalculateSlotRef[] => {
+    const durMins = Math.max(5, hhmmToMinutes(getTaskEndHhmm(task)) - hhmmToMinutes(task.time));
+    const singleReq: BatchActivityRequest = {
+      title: task.title || 'Activity',
+      frequency: 1,
+      duration: task.duration || `${durMins}m`,
+      repeat: 'once',
+      timePreference: 'anytime',
+    };
+    const busy = toExistingSummary(curOccupied);
+    const tryAlts = (buf: number, relaxRules: UserRuleSpec[]) => {
+      const attempt = fallbackSmartScheduler(
+        [singleReq],
+        busy,
+        eligibleWeekDays,
+        eligibleStartDayId,
+        relaxRules,
+        [],
+        [],
+        eligibleStartDateKey,
+        { bufferMins: buf }
+      );
+      const out: RecalculateSlotRef[] = [];
+      if (attempt.scheduledActivities.length > 0) {
+        const s = attempt.scheduledActivities[0];
+        out.push({
+          dayId: s.dayId,
+          dateKey: s.dateKey,
+          time: s.time,
+          endTime: s.endTime,
+          label: `${String(s.dayId).toUpperCase()} ${s.time}–${s.endTime}`,
+        });
+      }
+      if (attempt.unplacedActivities.length > 0 && Array.isArray(attempt.unplacedActivities[0].alternatives)) {
+        attempt.unplacedActivities[0].alternatives.forEach((a: any) => {
+          out.push({
+            dayId: a.dayId,
+            dateKey: a.dateKey,
+            time: a.time,
+            endTime: a.endTime,
+            label: a.label || `${String(a.dayId).toUpperCase()} ${a.time}–${a.endTime}`,
+          });
+        });
+      }
+      return out;
+    };
+
+    const collected: RecalculateSlotRef[] = [
+      ...tryAlts(bufferMins, activeRules),
+      ...tryAlts(0, activeRules),
+    ];
+    const seen = new Set<string>();
+    const unique: RecalculateSlotRef[] = [];
+    for (const s of collected) {
+      const k = `${s.dateKey || s.dayId}_${s.time}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        unique.push(s);
+        if (unique.length >= 3) break;
+      }
+    }
+    return unique;
+  };
+
+  for (const conflict of conflicts) {
+    const t = conflict.task;
+    const durMins = Math.max(5, hhmmToMinutes(getTaskEndHhmm(t)) - hhmmToMinutes(t.time));
+    const singleReq: BatchActivityRequest = {
+      title: t.title || 'Activity',
+      frequency: 1,
+      duration: t.duration || `${durMins}m`,
+      repeat: 'once',
+      timePreference: 'anytime',
+      description: t.notes,
+    };
+
+    const attempt = fallbackSmartScheduler(
+      [singleReq],
+      toExistingSummary(occupiedTasks),
+      eligibleWeekDays,
+      eligibleStartDayId,
+      activeRules,
+      [],
+      [],
+      eligibleStartDateKey,
+      { bufferMins }
+    );
+
+    if (attempt.scheduledActivities.length > 0) {
+      const placed = attempt.scheduledActivities[0];
+      occupiedTasks.push({
+        ...t,
+        dayId: placed.dayId,
+        dateKey: placed.dateKey,
+        time: placed.time,
+        endTime: placed.endTime,
+      });
+      moved.push({
+        id: t.id,
+        title: t.title,
+        occurrenceDateKey: t.occurrenceDateKey || t.dateKey || '',
+        from: {
+          dayId: t.dayId,
+          dateKey: t.dateKey || t.occurrenceDateKey || '',
+          time: t.time,
+          endTime: getTaskEndHhmm(t),
+        },
+        to: {
+          dayId: placed.dayId,
+          dateKey: placed.dateKey,
+          time: placed.time,
+          endTime: placed.endTime,
+        },
+        reason: `Moved around ${conflict.blockerTitle} to avoid overlap.`,
+      });
+      continue;
+    }
+
+    // If could not place and policy is move_then_remove, try evicting lower-priority movable tasks (Low before Normal, Normal before High)
+    let resolvedViaEviction = false;
+    if (policy === 'move_then_remove') {
+      const tPrio = getPrioRank(t);
+      const evictCandidates = occupiedTasks
+        .filter((occ) => !isMustKeep(occ) && !isChangeAnchor(occ) && getPrioRank(occ) > tPrio)
+        .sort((a, b) => getPrioRank(b) - getPrioRank(a)); // Lowest priority (rank 2) removed first
+
+      for (const victim of evictCandidates) {
+        const withoutVictim = occupiedTasks.filter(
+          (o) => !(o.id === victim.id && (o.dateKey || '') === (victim.dateKey || ''))
+        );
+        const retryAttempt = fallbackSmartScheduler(
+          [singleReq],
+          toExistingSummary(withoutVictim),
+          eligibleWeekDays,
+          eligibleStartDayId,
+          activeRules,
+          [],
+          [],
+          eligibleStartDateKey,
+          { bufferMins }
+        );
+        if (retryAttempt.scheduledActivities.length > 0) {
+          const placed = retryAttempt.scheduledActivities[0];
+          occupiedTasks = [
+            ...withoutVictim,
+            {
+              ...t,
+              dayId: placed.dayId,
+              dateKey: placed.dateKey,
+              time: placed.time,
+              endTime: placed.endTime,
+            },
+          ];
+          moved.push({
+            id: t.id,
+            title: t.title,
+            occurrenceDateKey: t.occurrenceDateKey || t.dateKey || '',
+            from: {
+              dayId: t.dayId,
+              dateKey: t.dateKey || t.occurrenceDateKey || '',
+              time: t.time,
+              endTime: getTaskEndHhmm(t),
+            },
+            to: {
+              dayId: placed.dayId,
+              dateKey: placed.dateKey,
+              time: placed.time,
+              endTime: placed.endTime,
+            },
+            reason: `Prioritized over lower-priority "${victim.title || 'Activity'}".`,
+          });
+          // Remove any previous moved record if victim had been moved earlier
+          const prevMovedIdx = moved.findIndex(
+            (m) => m.id === victim.id && m.occurrenceDateKey === (victim.occurrenceDateKey || victim.dateKey || '')
+          );
+          if (prevMovedIdx !== -1) moved.splice(prevMovedIdx, 1);
+
+          removed.push({
+            id: victim.id,
+            title: victim.title,
+            occurrenceDateKey: victim.occurrenceDateKey || victim.dateKey || '',
+            from: {
+              dayId: victim.dayId,
+              dateKey: victim.dateKey || victim.occurrenceDateKey || '',
+              time: victim.time,
+              endTime: getTaskEndHhmm(victim),
+            },
+            reason: `Removed lower-priority session so "${t.title}" could fit without overlap.`,
+            replacedBy: t.title || primaryChangeTitle,
+            alternatives: getAlternativesForTask(victim, occupiedTasks),
+          });
+          resolvedViaEviction = true;
+          break;
+        }
+      }
+    }
+
+    if (resolvedViaEviction) continue;
+
+    const alts = getAlternativesForTask(t, occupiedTasks);
+    if (policy === 'move_then_remove') {
+      removed.push({
+        id: t.id,
+        title: t.title,
+        occurrenceDateKey: t.occurrenceDateKey || t.dateKey || '',
+        from: {
+          dayId: t.dayId,
+          dateKey: t.dateKey || t.occurrenceDateKey || '',
+          time: t.time,
+          endTime: getTaskEndHhmm(t),
+        },
+        reason: `No free ${t.duration || `${durMins}m`} slot with ${bufferMins}m buffer available.`,
+        replacedBy: conflict.blockerTitle,
+        alternatives: alts,
+      });
+    } else {
+      unplaced.push({
+        id: t.id,
+        title: t.title,
+        occurrenceDateKey: t.occurrenceDateKey || t.dateKey || '',
+        from: {
+          dayId: t.dayId,
+          dateKey: t.dateKey || t.occurrenceDateKey || '',
+          time: t.time,
+          endTime: getTaskEndHhmm(t),
+        },
+        reason: `Could not move "${t.title}" around ${conflict.blockerTitle} without removing another activity.`,
+        alternatives: alts,
+      });
+    }
+  }
+
+  const reasoning =
+    moved.length === 0 && removed.length === 0 && unplaced.length === 0
+      ? 'No existing activities conflicted with your change.'
+      : `Recalculated around "${primaryChangeTitle}" across eligible days with ${bufferMins}m buffers (${moved.length} moved, ${removed.length} removed, ${unplaced.length} unplaced).`;
+
+  return { reasoning, moved, removed, unplaced };
+}
+
+function validateRecalculationInCode(params: {
+  candidate: any;
+  change: RecalculateChangeInput;
+  mustKeepSet: Set<string>;
+  policy: 'move_then_remove' | 'never_remove';
+  bufferMins: number;
+  activeRules: UserRuleSpec[];
+  eligibleWeekDays: WeekDaySummary[];
+  eligibleStartDateKey: string;
+  eligibleTasks: RecalculateTaskInput[];
+}): { valid: boolean; errors: string[] } {
+  const {
+    candidate,
+    change,
+    mustKeepSet,
+    policy,
+    bufferMins,
+    activeRules,
+    eligibleWeekDays,
+    eligibleStartDateKey,
+    eligibleTasks,
+  } = params;
+
+  const errors: string[] = [];
+  if (!candidate || typeof candidate !== 'object') {
+    return { valid: false, errors: ['Missing JSON object response.'] };
+  }
+
+  const movedList = Array.isArray(candidate.moved) ? candidate.moved : [];
+  const removedList = Array.isArray(candidate.removed) ? candidate.removed : [];
+  const eligibleDateKeys = new Set(eligibleWeekDays.map((d) => d.dateKey));
+  const eligibleDayIds = eligibleWeekDays.map((d) => d.dayId);
+
+  if (policy === 'never_remove' && removedList.length > 0) {
+    errors.push('Policy is "never_remove", so the "removed" array MUST be empty.');
+  }
+
+  const taskByKey = new Map<string, RecalculateTaskInput>();
+  eligibleTasks.forEach((t) => {
+    const k = occKeyForTask(t);
+    taskByKey.set(k, t);
+    if (!taskByKey.has(t.id)) taskByKey.set(t.id, t);
+  });
+
+  const findOrigTask = (id: string, occDate?: string): RecalculateTaskInput | undefined =>
+    (occDate ? taskByKey.get(`${id}__${occDate}`) : undefined) || taskByKey.get(id);
+
+  // Check moved items
+  for (const m of movedList) {
+    if (!m?.id || !m?.to) {
+      errors.push('Every moved entry must include id and to slot.');
+      continue;
+    }
+    const orig = findOrigTask(m.id, m.occurrenceDateKey);
+    if (!orig) {
+      errors.push(`Moved id "${m.id}" is not an eligible activity in this week.`);
+      continue;
+    }
+    if (orig.locked) {
+      errors.push(`Locked activity "${orig.title || orig.id}" was moved. Locked activities NEVER move.`);
+    }
+    if (mustKeepSet.has(orig.id) || mustKeepSet.has(occKeyForTask(orig))) {
+      errors.push(`Must-keep activity "${orig.title || orig.id}" was moved.`);
+    }
+    const toDate = m.to.dateKey || eligibleWeekDays.find((w) => w.dayId === m.to.dayId)?.dateKey || '';
+    if (!toDate || toDate < eligibleStartDateKey || !eligibleDateKeys.has(toDate)) {
+      errors.push(`Moved activity "${orig.title || orig.id}" was placed on past or out-of-scope date "${toDate}".`);
+    }
+  }
+
+  // Check removed items
+  for (const r of removedList) {
+    if (!r?.id) {
+      errors.push('Every removed entry must include id.');
+      continue;
+    }
+    const orig = findOrigTask(r.id, r.occurrenceDateKey);
+    if (!orig) continue;
+    if (orig.locked) {
+      errors.push(`Locked activity "${orig.title || orig.id}" was removed. Locked activities NEVER get removed.`);
+    }
+    if (mustKeepSet.has(orig.id) || mustKeepSet.has(occKeyForTask(orig))) {
+      errors.push(`Must-keep activity "${orig.title || orig.id}" was removed.`);
+    }
+  }
+
+  // Reconstruct resulting eligible-day tasks after change + moved + removed
+  const movedKeys = new Map<string, any>();
+  movedList.forEach((m: any) => {
+    const orig = findOrigTask(m.id, m.occurrenceDateKey);
+    if (orig) movedKeys.set(occKeyForTask(orig), m);
+  });
+  const removedKeys = new Set<string>();
+  removedList.forEach((r: any) => {
+    const orig = findOrigTask(r.id, r.occurrenceDateKey);
+    if (orig) removedKeys.add(occKeyForTask(orig));
+  });
+
+  const unplacedList = Array.isArray(candidate.unplaced) ? candidate.unplaced : [];
+  const unplacedKeys = new Set<string>();
+  unplacedList.forEach((u: any) => {
+    const orig = findOrigTask(u?.id, u?.occurrenceDateKey);
+    if (orig) unplacedKeys.add(occKeyForTask(orig));
+  });
+
+  const resulting: {
+    id: string;
+    title: string;
+    dayId: string;
+    dateKey: string;
+    time: string;
+    endTime: string;
+    duration?: string;
+    locked: boolean;
+    notes?: string;
+    category?: string;
+    isMovedOrChanged: boolean;
+  }[] = [];
+
+  for (const t of eligibleTasks) {
+    const ok = occKeyForTask(t);
+    if (removedKeys.has(ok)) continue;
+    if (policy === 'never_remove' && unplacedKeys.has(ok)) continue;
+
+    // Handle explicit cancel_event or move_event from change
+    const isCancelTarget =
+      change.type === 'cancel_event' &&
+      !t.locked &&
+      ((change.targetId && t.id === change.targetId && (!change.targetOccurrenceDateKey || (t.occurrenceDateKey || t.dateKey) === change.targetOccurrenceDateKey)) ||
+        (change.title && (t.title || '').trim().toLowerCase() === change.title.trim().toLowerCase() && (!change.dateKey || (t.occurrenceDateKey || t.dateKey) === change.dateKey)));
+    if (isCancelTarget) continue;
+
+    const m = movedKeys.get(ok);
+    if (m) {
+      const toDate = m.to.dateKey || eligibleWeekDays.find((w) => w.dayId === m.to.dayId)?.dateKey || '';
+      const dur = parseDurationToMinutes(t.duration);
+      const endT = m.to.endTime || minutesToHhmm(hhmmToMinutes(m.to.time) + dur);
+      resulting.push({
+        id: t.id,
+        title: t.title || 'Activity',
+        dayId: m.to.dayId,
+        dateKey: toDate,
+        time: m.to.time,
+        endTime: endT,
+        duration: t.duration,
+        locked: Boolean(t.locked),
+        notes: t.notes,
+        category: t.category,
+        isMovedOrChanged: true,
+      });
+    } else {
+      const tDate = t.occurrenceDateKey || t.dateKey || eligibleWeekDays.find((w) => w.dayId === t.dayId)?.dateKey || '';
+      resulting.push({
+        id: t.id,
+        title: t.title || 'Activity',
+        dayId: t.dayId,
+        dateKey: tDate,
+        time: t.time,
+        endTime: getTaskEndHhmm(t),
+        duration: t.duration,
+        locked: Boolean(t.locked),
+        notes: t.notes,
+        category: t.category,
+        isMovedOrChanged:
+          change.type === 'move_event' &&
+          Boolean(change.targetId && t.id === change.targetId),
+      });
+    }
+  }
+
+  // Add fixed event or unavailable block if applicable
+  const changeBlocks: { dayId: string; dateKey: string; time: string; endTime: string; title: string }[] = [];
+  if (change.type === 'add_fixed') {
+    const td = eligibleWeekDays.find((w) => w.dateKey === change.dateKey) || eligibleWeekDays.find((w) => w.dayId === change.dayId);
+    if (td && change.start && change.end) {
+      resulting.push({
+        id: '__added_fixed__',
+        title: change.title || 'Fixed Event',
+        dayId: td.dayId,
+        dateKey: td.dateKey,
+        time: change.start,
+        endTime: change.end,
+        locked: true,
+        isMovedOrChanged: true,
+      });
+    }
+  } else if (change.type === 'unavailable') {
+    const td = eligibleWeekDays.find((w) => w.dateKey === change.dateKey) || eligibleWeekDays.find((w) => w.dayId === change.dayId);
+    if (td) {
+      changeBlocks.push({
+        dayId: td.dayId,
+        dateKey: td.dateKey,
+        time: change.start || '00:00',
+        endTime: change.end || '23:59',
+        title: change.title || 'Unavailable',
+      });
+    }
+  }
+
+  // Reuse validateScheduleInCode on moved/changed items against remaining fixed items
+  const movedAsProposed = resulting.filter((r) => r.isMovedOrChanged);
+  const unchangedAsExisting: ExistingActivitySummary[] = [
+    ...resulting
+      .filter((r) => !r.isMovedOrChanged)
+      .map((r) => ({
+        id: r.id,
+        title: r.title,
+        dayId: r.dayId,
+        dateKey: r.dateKey,
+        time: r.time,
+        endTime: r.endTime,
+        duration: r.duration,
+        locked: r.locked,
+        category: r.category,
+      })),
+    ...changeBlocks.map((b, idx) => ({
+      id: `__unavail_${idx}`,
+      title: b.title,
+      dayId: b.dayId,
+      dateKey: b.dateKey,
+      time: b.time,
+      endTime: b.endTime,
+      locked: true,
+      category: 'Blocked',
+    })),
+  ];
+
+  const coreValidation = validateScheduleInCode(
+    movedAsProposed,
+    unchangedAsExisting,
+    eligibleDayIds,
+    [],
+    activeRules,
+    {
+      currentWeekDateKeys: eligibleDateKeys,
+      todayDateKey: eligibleStartDateKey,
+      skipFrequencyCheck: true,
+    }
+  );
+  if (!coreValidation.valid) {
+    errors.push(...coreValidation.errors);
+  }
+
+  // Check pairwise overlaps and bufferMins on every day for resulting items + unavailable blocks
+  for (let i = 0; i < resulting.length; i++) {
+    const a = resulting[i];
+    const aStart = hhmmToMinutes(a.time);
+    const aEnd = hhmmToMinutes(a.endTime);
+
+    for (const blk of changeBlocks) {
+      if (a.locked) continue;
+      if (a.dateKey !== blk.dateKey) continue;
+      const bStart = hhmmToMinutes(blk.time);
+      const bEnd = hhmmToMinutes(blk.endTime);
+      if (aStart < bEnd && bStart < aEnd) {
+        errors.push(`"${a.title}" (${a.time}–${a.endTime}) overlaps unavailable block (${blk.time}–${blk.endTime}) on ${a.dateKey}.`);
+      }
+    }
+
+    for (let j = i + 1; j < resulting.length; j++) {
+      const b = resulting[j];
+      if (a.dateKey !== b.dateKey) continue;
+      const bStart = hhmmToMinutes(b.time);
+      const bEnd = hhmmToMinutes(b.endTime);
+      if (aStart < bEnd && bStart < aEnd) {
+        errors.push(`Overlap on ${a.dateKey}: "${a.title}" (${a.time}–${a.endTime}) and "${b.title}" (${b.time}–${b.endTime}).`);
+      } else if ((a.isMovedOrChanged || b.isMovedOrChanged) && bufferMins > 0) {
+        if (aStart < bEnd + bufferMins && bStart - bufferMins < aEnd) {
+          errors.push(`Missed ${bufferMins}m buffer on ${a.dateKey} between "${a.title}" (${a.time}–${a.endTime}) and "${b.title}" (${b.time}–${b.endTime}).`);
+        }
+      }
+    }
+  }
+
+  // Enforce active user rules in code across resulting items
+  if (activeRules.length > 0) {
+    const ruleReport = validateZeroRuleViolations(
+      resulting.map((r) => ({
+        id: r.id,
+        title: r.title,
+        dayId: r.dayId as any,
+        dateKey: r.dateKey,
+        time: r.time,
+        endTime: r.endTime,
+        duration: r.duration,
+        repeat: 'once',
+        locked: r.locked,
+        notes: r.notes,
+        category: r.category,
+        completed: false,
+        status: 'todo',
+      })),
+      activeRules,
+      { respectPreExistingLocked: true, defaultAnchorDateKey: eligibleStartDateKey }
+    );
+    if (ruleReport.removedItems.length > 0) {
+      ruleReport.removedItems.forEach((ri) => {
+        errors.push(`User rule violation on "${ri.task.title}": ${ri.reason}`);
+      });
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+app.post('/api/gemini/recalculate-week', async (req, res) => {
+  try {
+    const {
+      change,
+      priorities = {},
+      mustKeepIds = [],
+      policy = 'move_then_remove',
+      bufferMins = 15,
+      confirmedRules = [],
+      extraInstructions = '',
+      currentDayId,
+      todayDateKey,
+      weekDays = [],
+      expandedTasks = [],
+    }: {
+      change: RecalculateChangeInput;
+      priorities?: Record<string, 'high' | 'normal' | 'low'>;
+      mustKeepIds?: string[];
+      policy?: 'move_then_remove' | 'never_remove';
+      bufferMins?: number;
+      confirmedRules?: UserRuleSpec[];
+      extraInstructions?: string;
+      currentDayId?: string;
+      todayDateKey?: string;
+      weekDays?: WeekDaySummary[];
+      expandedTasks?: RecalculateTaskInput[];
+    } = req.body || {};
+
+    if (!change || !weekDays || weekDays.length === 0) {
+      return res.status(400).json({ error: 'Missing change or weekDays payload' });
+    }
+
+    const effectiveTodayKey =
+      todayDateKey || formatLocalDateKey(new Date());
+    const eligibleWeekDays = weekDays.filter((w) => w.dateKey >= effectiveTodayKey);
+    const changeApplied = formatChangeOneLine(change);
+
+    if (eligibleWeekDays.length === 0) {
+      return res.json({
+        success: true,
+        modelUsed: 'deterministic-scope',
+        changeApplied,
+        reasoning: 'All days in this past week are unchanged.',
+        moved: [],
+        removed: [],
+        unplaced: [],
+      });
+    }
+
+    const eligibleDateKeySet = new Set(eligibleWeekDays.map((w) => w.dateKey));
+    const eligibleStartDayId = eligibleWeekDays[0].dayId;
+    const eligibleStartDateKey = eligibleWeekDays[0].dateKey;
+
+    const eligibleTasks = (expandedTasks || []).filter((t) => {
+      const dKey = t.occurrenceDateKey || t.dateKey || weekDays.find((w) => w.dayId === t.dayId)?.dateKey || '';
+      return eligibleDateKeySet.has(dKey);
+    });
+
+    const mustKeepSet = new Set<string>(mustKeepIds || []);
+
+    const autoExtra = extractUserRulesDeterministic(
+      [extraInstructions || '', change.notes || '', change.type === 'other' ? change.title || '' : ''].filter(Boolean),
+      { refDate: new Date(`${effectiveTodayKey}T00:00:00`) }
+    ).rules;
+    const activeRules: UserRuleSpec[] = [
+      ...(confirmedRules || []).filter((r) => r.enabled !== false),
+      ...autoExtra.filter(
+        (ar) =>
+          !(confirmedRules || []).some(
+            (cr) =>
+              cr.sourceText.trim().toLowerCase() === ar.sourceText.trim().toLowerCase() ||
+              cr.summary.trim().toLowerCase() === ar.summary.trim().toLowerCase()
+          )
+      ),
+    ];
+
+    const fallbackPlan = runDeterministicRecalculation({
+      change,
+      priorities,
+      mustKeepSet,
+      policy,
+      bufferMins,
+      activeRules,
+      eligibleWeekDays,
+      eligibleStartDayId,
+      eligibleStartDateKey,
+      eligibleTasks,
+    });
+
+    let finalPlan = fallbackPlan;
+    let successfulModel = 'deterministic-recalculator';
+
+    const recalcSchema = {
+      type: Type.OBJECT,
+      properties: {
+        reasoning: { type: Type.STRING },
+        moved: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              occurrenceDateKey: { type: Type.STRING },
+              from: {
+                type: Type.OBJECT,
+                properties: {
+                  dayId: { type: Type.STRING },
+                  dateKey: { type: Type.STRING },
+                  time: { type: Type.STRING },
+                  endTime: { type: Type.STRING },
+                },
+                required: ['dayId', 'dateKey', 'time', 'endTime'],
+              },
+              to: {
+                type: Type.OBJECT,
+                properties: {
+                  dayId: { type: Type.STRING },
+                  dateKey: { type: Type.STRING },
+                  time: { type: Type.STRING },
+                  endTime: { type: Type.STRING },
+                },
+                required: ['dayId', 'dateKey', 'time', 'endTime'],
+              },
+              reason: { type: Type.STRING },
+            },
+            required: ['id', 'from', 'to', 'reason'],
+          },
+        },
+        removed: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              occurrenceDateKey: { type: Type.STRING },
+              from: {
+                type: Type.OBJECT,
+                properties: {
+                  dayId: { type: Type.STRING },
+                  dateKey: { type: Type.STRING },
+                  time: { type: Type.STRING },
+                  endTime: { type: Type.STRING },
+                },
+              },
+              reason: { type: Type.STRING },
+              replacedBy: { type: Type.STRING },
+            },
+            required: ['id', 'reason', 'replacedBy'],
+          },
+        },
+        unplaced: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              occurrenceDateKey: { type: Type.STRING },
+              reason: { type: Type.STRING },
+              alternatives: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    dayId: { type: Type.STRING },
+                    dateKey: { type: Type.STRING },
+                    time: { type: Type.STRING },
+                    endTime: { type: Type.STRING },
+                    label: { type: Type.STRING },
+                  },
+                },
+              },
+            },
+            required: ['id', 'reason'],
+          },
+        },
+      },
+      required: ['reasoning', 'moved', 'removed', 'unplaced'],
+    };
+
+    const sysInstruction = `${MANDATORY_USER_PRIORITY_INSTRUCTION}
+
+You are rebuilding the remaining eligible days of the user's week around a schedule change.
+RULES:
+1. Eligible days ONLY: ${eligibleWeekDays.map((w) => `${w.dayId}(${w.dateKey})`).join(', ')}. Never place anything on past days (< ${eligibleStartDateKey}).
+2. Locked activities (locked=true) and must-keep ids (${Array.from(mustKeepSet).join(', ') || 'none'}) NEVER move and NEVER get removed.
+3. Policy: "${policy}". ${policy === 'never_remove' ? 'You MUST return removed=[] and put any conflicting item that does not fit into unplaced with up to 3 free alternative slots.' : 'Move conflicting activities into free slots first; remove ONLY if nothing fits (remove Low before Normal, Normal before High).'}
+4. Leave at least ${bufferMins} minutes buffer around moved/new events. Zero overlaps anywhere.
+5. Respect EVERY confirmed user rule strictly.`;
+
+    const baseRecalcPrompt = `SCHEDULE CHANGE:
+${JSON.stringify(change, null, 2)}
+
+ELIGIBLE DAYS:
+${JSON.stringify(eligibleWeekDays, null, 2)}
+
+ELIGIBLE EXPANDED ACTIVITIES:
+${JSON.stringify(eligibleTasks, null, 2)}
+
+PRIORITIES (high > normal > low):
+${JSON.stringify(priorities, null, 2)}
+
+MUST-KEEP IDS:
+${JSON.stringify(Array.from(mustKeepSet), null, 2)}
+
+CONFIRMED USER RULES (HIGHEST PRIORITY):
+${JSON.stringify(activeRules, null, 2)}
+
+EXTRA USER INSTRUCTIONS:
+"${extraInstructions || ''}"
+
+Return JSON { reasoning, moved, removed, unplaced }.`;
+
+    if (process.env.GEMINI_API_KEY) {
+      const aiStartMs = Date.now();
+      const callWithTimeout = <T,>(p: Promise<T>, ms: number): Promise<T> =>
+        Promise.race([
+          p,
+          new Promise<T>((_, rej) =>
+            setTimeout(() => rej(new Error(`Gemini timeout after ${ms}ms`)), ms)
+          ),
+        ]);
+
+      for (const modelName of SCHEDULING_MODELS) {
+        if (Date.now() - aiStartMs > 24000) break;
+        let attemptPrompt = baseRecalcPrompt;
+        let acceptedFromModel = false;
+        try {
+          for (let pass = 0; pass < 2; pass++) {
+            if (Date.now() - aiStartMs > 24000) break;
+            const response = await callWithTimeout(
+              ai.models.generateContent({
+                model: modelName,
+                contents: attemptPrompt,
+                config: buildGeminiConfig(modelName, {
+                  systemInstruction: sysInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: recalcSchema,
+                }),
+              }),
+              12000
+            );
+
+            const parsed = JSON.parse(response.text || '{}');
+            const validation = validateRecalculationInCode({
+              candidate: parsed,
+              change,
+              mustKeepSet,
+              policy,
+              bufferMins,
+              activeRules,
+              eligibleWeekDays,
+              eligibleStartDateKey,
+              eligibleTasks,
+            });
+
+            if (validation.valid) {
+              // Ensure every moved/removed/unplaced item includes title and 3 alternative slots for removed items
+              const enrichTask = (id: string, occKey?: string) =>
+                eligibleTasks.find(
+                  (t) => t.id === id && (!occKey || (t.occurrenceDateKey || t.dateKey) === occKey)
+                ) || eligibleTasks.find((t) => t.id === id);
+
+              const enrichedMoved = (parsed.moved || []).map((m: any) => {
+                const orig = enrichTask(m.id, m.occurrenceDateKey);
+                return {
+                  ...m,
+                  title: orig?.title || 'Activity',
+                  occurrenceDateKey: m.occurrenceDateKey || orig?.occurrenceDateKey || orig?.dateKey || '',
+                };
+              });
+
+              const enrichedRemoved = (parsed.removed || []).map((r: any) => {
+                const orig = enrichTask(r.id, r.occurrenceDateKey);
+                const fbMatch = fallbackPlan.removed.find((f) => f.id === r.id);
+                return {
+                  ...r,
+                  title: orig?.title || 'Activity',
+                  occurrenceDateKey: r.occurrenceDateKey || orig?.occurrenceDateKey || orig?.dateKey || '',
+                  from: r.from || (orig ? {
+                    dayId: orig.dayId,
+                    dateKey: orig.occurrenceDateKey || orig.dateKey || '',
+                    time: orig.time,
+                    endTime: getTaskEndHhmm(orig),
+                  } : undefined),
+                  alternatives: Array.isArray(r.alternatives) && r.alternatives.length > 0
+                    ? r.alternatives.slice(0, 3)
+                    : fbMatch?.alternatives || [],
+                };
+              });
+
+              const enrichedUnplaced = (parsed.unplaced || []).map((u: any) => {
+                const orig = enrichTask(u.id, u.occurrenceDateKey);
+                const fbMatch = fallbackPlan.unplaced.find((f) => f.id === u.id);
+                return {
+                  ...u,
+                  title: orig?.title || 'Activity',
+                  occurrenceDateKey: u.occurrenceDateKey || orig?.occurrenceDateKey || orig?.dateKey || '',
+                  from: orig ? {
+                    dayId: orig.dayId,
+                    dateKey: orig.occurrenceDateKey || orig.dateKey || '',
+                    time: orig.time,
+                    endTime: getTaskEndHhmm(orig),
+                  } : undefined,
+                  alternatives:
+                    Array.isArray(u.alternatives) && u.alternatives.length > 0
+                      ? u.alternatives.slice(0, 3)
+                      : fbMatch?.alternatives || [],
+                };
+              });
+
+              finalPlan = {
+                reasoning: parsed.reasoning || fallbackPlan.reasoning,
+                moved: enrichedMoved,
+                removed: enrichedRemoved,
+                unplaced: enrichedUnplaced,
+              };
+              successfulModel = modelName;
+              acceptedFromModel = true;
+              break;
+            } else {
+              console.warn(`[Recalculate Week] Validation failed on ${modelName} (pass ${pass + 1}):`, validation.errors);
+              attemptPrompt = `${baseRecalcPrompt}\n\nPREVIOUS ATTEMPT FAILED VALIDATION:\n${validation.errors.join('\n')}\nFix every listed error strictly.`;
+            }
+          }
+          if (acceptedFromModel) break;
+        } catch (err: any) {
+          console.warn(`[Recalculate Week] Model ${modelName} error (${err?.message || err}), trying next...`);
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      modelUsed: successfulModel,
+      changeApplied,
+      reasoning: finalPlan.reasoning,
+      moved: finalPlan.moved,
+      removed: finalPlan.removed,
+      unplaced: finalPlan.unplaced,
+    });
+  } catch (error: any) {
+    console.error('Error recalculating week:', error);
+    return res.status(500).json({
+      error: 'Failed to recalculate week',
+      message: error?.message,
+    });
+  }
+});
 
 // In development, mount Vite middleware for full-stack SPA experience
 async function startServer() {

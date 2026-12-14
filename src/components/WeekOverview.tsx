@@ -25,6 +25,7 @@ interface WeekOverviewProps {
   onOpenAddTask: (defaultDay?: DayId) => void;
   onOpenAiBatch?: () => void;
   onOpenUploadSchedule?: () => void;
+  onOpenRecalculateWeek?: () => void;
   onRemoveAllBatchActivities?: () => void;
   weekDays: CalendarDay[];
   weekOffset?: number;
@@ -47,6 +48,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   onOpenAddTask,
   onOpenAiBatch,
   onOpenUploadSchedule,
+  onOpenRecalculateWeek,
   onRemoveAllBatchActivities,
   weekDays,
   weekOffset = 0,
@@ -309,6 +311,19 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
             >
               <span className="material-symbols-outlined text-[15px]">photo_camera</span>
               <span className="hidden sm:inline">Upload Schedule</span>
+            </button>
+          )}
+
+          {/* Recalculate Week Button */}
+          {onOpenRecalculateWeek && (
+            <button
+              type="button"
+              onClick={onOpenRecalculateWeek}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-[#2e4faa] dark:text-[#7d9eff] bg-[#2e4faa]/10 dark:bg-[#2e4faa]/20 hover:bg-[#2e4faa]/20 border border-[#2e4faa]/25 transition-all shadow-xs cursor-pointer"
+              title="Recalculate Week"
+            >
+              <span className="material-symbols-outlined text-[16px]">autorenew</span>
+              <span className="hidden sm:inline">Recalculate Week</span>
             </button>
           )}
 

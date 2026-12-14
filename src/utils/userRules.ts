@@ -1413,7 +1413,11 @@ export function enforceUserRulesOnTasks(
 export function validateZeroRuleViolations(
   tasks: Task[],
   rules: UserRuleSpec[],
-  options?: { treatAllAsClassSchedule?: boolean; defaultAnchorDateKey?: string }
+  options?: {
+    treatAllAsClassSchedule?: boolean;
+    defaultAnchorDateKey?: string;
+    respectPreExistingLocked?: boolean;
+  }
 ): RuleEnforcementReport {
   let current = tasks;
   let totalRemoved: { task: Task; reason: string }[] = [];

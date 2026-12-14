@@ -13,6 +13,7 @@ interface HeaderProps {
   onNavigate: (view: 'week-overview' | 'day-detail' | 'weekly-review' | 'habits') => void;
   onOpenAddTask: () => void;
   onOpenAiBatch: () => void;
+  onOpenRecalculateWeek?: () => void;
   onOpenUploadSchedule?: () => void;
   onOpenFocusTimer: () => void;
   onOpenSettings?: () => void;
@@ -32,6 +33,7 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   onOpenAddTask,
   onOpenAiBatch,
+  onOpenRecalculateWeek,
   onOpenUploadSchedule,
   onOpenFocusTimer,
   onOpenSettings,
@@ -199,6 +201,18 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="material-symbols-outlined text-[16px]">auto_awesome</span>
             <span className="hidden sm:inline">Batch AI</span>
           </button>
+
+          {/* Recalculate Week CTA (same secondary style as Batch AI) */}
+          {onOpenRecalculateWeek && (
+            <button
+              onClick={onOpenRecalculateWeek}
+              title="Recalculate Week"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-[#2e4faa] dark:text-[#7d9eff] bg-[#2e4faa]/10 dark:bg-[#2e4faa]/20 hover:bg-[#2e4faa]/20 transition-all border border-[#2e4faa]/25 shadow-xs cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px]">autorenew</span>
+              <span className="hidden sm:inline">Recalculate Week</span>
+            </button>
+          )}
 
           {/* Add Activity primary CTA */}
           <button

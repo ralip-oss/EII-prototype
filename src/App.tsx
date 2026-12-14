@@ -22,6 +22,9 @@ import {
   getDayIdFromDateKey,
   buildCalendarDayFromDateKey,
   findOverlappingTasks,
+  expandTasksForDays,
+  getTaskIntervalMinutes,
+  doTimeIntervalsOverlap,
   stripRuntimeTaskFields,
   durationToMinutes,
   minutesToTime,
@@ -48,6 +51,11 @@ import { SettingsModal } from './components/SettingsModal';
 import { RecurringActionModal } from './components/RecurringActionModal';
 import { OverlapDialog, OverlapResolutionPayload } from './components/OverlapDialog';
 import { RuleConfirmationModal } from './components/RuleConfirmationModal';
+import {
+  RecalculateWeekModal,
+  RecalculateApplyPayload,
+} from './components/RecalculateWeekModal';
+import { zenAudio } from './utils/audio';
 import {
   UnclearInstructionItem,
   UserRuleSpec,
@@ -177,6 +185,7 @@ export default function App() {
   const [isAddTaskOpen, setIsAddTaskOpen] = useState(false);
   const [addTaskDefaultDay, setAddTaskDefaultDay] = useState<DayId>(getTodayDayId());
   const [isAiBatchOpen, setIsAiBatchOpen] = useState(false);
+  const [isRecalculateOpen, setIsRecalculateOpen] = useState(false);
   const [isUploadScheduleOpen, setIsUploadScheduleOpen] = useState(false);
   const [isFocusTimerOpen, setIsFocusTimerOpen] = useState(false);
   const [isHabitsModalOpen, setIsHabitsModalOpen] = useState(false);
@@ -399,6 +408,7 @@ export default function App() {
       if (e.key === 'Escape') {
         setIsAddTaskOpen(false);
         setIsAiBatchOpen(false);
+        setIsRecalculateOpen(false);
         setIsUploadScheduleOpen(false);
         setIsFocusTimerOpen(false);
         setIsHabitsModalOpen(false);
@@ -1172,6 +1182,182 @@ export default function App() {
     }
   };
 
+  const handleApplyRecalculation = async (
+    payload: RecalculateApplyPayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const taskMap = new Map<string, Task>(tasks.map((t) => [t.id, { ...t }]));
+    const upsertsMap = new Map<string, Task>();
+    const deleteIds = new Set<string>();
+
+    // 1. Apply removals (single-occurrence exclusion on recurring, full delete on one-off)
+    for (const rem of payload.removalsToApply) {
+      const orig = taskMap.get(rem.taskId);
+      if (!orig || orig.locked) continue;
+
+      const isRecurring = Boolean(orig.repeat && orig.repeat !== 'once');
+      if (isRecurring) {
+        const updatedSeries: Task = {
+          ...stripRuntimeTaskFields(orig),
+          excludedDates: rem.occurrenceDateKey
+            ? Array.from(new Set([...(orig.excludedDates || []), rem.occurrenceDateKey]))
+            : orig.excludedDates,
+        };
+        taskMap.set(updatedSeries.id, updatedSeries);
+        upsertsMap.set(updatedSeries.id, updatedSeries);
+      } else {
+        taskMap.delete(orig.id);
+        upsertsMap.delete(orig.id);
+        deleteIds.add(orig.id);
+      }
+    }
+
+    // 2. Apply moves (recurring -> exclude occurrence + create detached repeat:'once' with new id)
+    for (const mv of payload.movesToApply) {
+      const orig = taskMap.get(mv.taskId);
+      if (!orig || orig.locked) continue;
+
+      const isRecurring = Boolean(orig.repeat && orig.repeat !== 'once');
+      if (isRecurring) {
+        const excludedSeries: Task = {
+          ...stripRuntimeTaskFields(orig),
+          excludedDates: mv.occurrenceDateKey
+            ? Array.from(new Set([...(orig.excludedDates || []), mv.occurrenceDateKey]))
+            : orig.excludedDates,
+        };
+        taskMap.set(excludedSeries.id, excludedSeries);
+        upsertsMap.set(excludedSeries.id, excludedSeries);
+
+        const detachedMoved: Task = {
+          ...stripRuntimeTaskFields(orig),
+          id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          repeat: 'once',
+          excludedDates: undefined,
+          recurrenceEndDate: undefined,
+          completedDates: undefined,
+          dayId: mv.to.dayId,
+          dateKey: mv.to.dateKey,
+          time: mv.to.time,
+          endTime: mv.to.endTime,
+        };
+        taskMap.set(detachedMoved.id, detachedMoved);
+        upsertsMap.set(detachedMoved.id, detachedMoved);
+      } else {
+        const movedTask: Task = {
+          ...stripRuntimeTaskFields(orig),
+          dayId: mv.to.dayId,
+          dateKey: mv.to.dateKey,
+          time: mv.to.time,
+          endTime: mv.to.endTime,
+        };
+        taskMap.set(movedTask.id, movedTask);
+        upsertsMap.set(movedTask.id, movedTask);
+      }
+    }
+
+    // 3. Apply added fixed event if change type is add_fixed
+    if (payload.change.type === 'add_fixed' && payload.change.dateKey && payload.change.start) {
+      const fixedDateKey = payload.change.dateKey;
+      const fixedDayId = payload.change.dayId || getDayIdFromDateKey(fixedDateKey);
+      const startT = payload.change.start;
+      const endT = payload.change.end || minutesToTime(timeToMinutes(startT) + 60);
+      const durMins = Math.max(5, timeToMinutes(endT) - timeToMinutes(startT));
+      const title = (payload.change.title || 'Fixed Event').trim();
+      const existingSame = Array.from(taskMap.values()).find(
+        (t) => t.title.trim().toLowerCase() === title.toLowerCase()
+      );
+      const fixedTask: Task = {
+        id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        color: existingSame?.color || getTaskColor(title),
+        dayId: fixedDayId,
+        dateKey: fixedDateKey,
+        time: startT,
+        endTime: endT,
+        duration: `${durMins}m`,
+        repeat: 'once',
+        locked: true,
+        category: 'Focus',
+        completed: false,
+        status: 'todo',
+      };
+      taskMap.set(fixedTask.id, fixedTask);
+      upsertsMap.set(fixedTask.id, fixedTask);
+    }
+
+    const candidateTasks = Array.from(taskMap.values());
+    const eligibleCalendarDays = payload.eligibleDateKeys.map((dk) =>
+      buildCalendarDayFromDateKey(dk)
+    );
+    const expandedEligible = expandTasksForDays(candidateTasks, eligibleCalendarDays);
+
+    // 4. Validate confirmed user rules via validateZeroRuleViolations
+    if (payload.confirmedRules.length > 0) {
+      const ruleReport = validateZeroRuleViolations(expandedEligible, payload.confirmedRules, {
+        respectPreExistingLocked: true,
+        defaultAnchorDateKey: payload.eligibleDateKeys[0],
+      });
+      if (ruleReport.removedItems.length > 0) {
+        const firstErr = ruleReport.removedItems[0];
+        return {
+          ok: false,
+          error: `Rule check blocked "${firstErr.task.title}": ${firstErr.reason}`,
+        };
+      }
+    }
+
+    // 5. Unavailable block check if change was unavailable
+    if (
+      payload.change.type === 'unavailable' &&
+      payload.change.dateKey &&
+      payload.change.start &&
+      payload.change.end
+    ) {
+      const uStart = timeToMinutes(payload.change.start);
+      const uEnd = timeToMinutes(payload.change.end);
+      for (const occ of expandedEligible) {
+        if ((occ.occurrenceDateKey || occ.dateKey) !== payload.change.dateKey) continue;
+        if (occ.locked) continue;
+        const iv = getTaskIntervalMinutes(occ);
+        if (doTimeIntervalsOverlap(iv.start, iv.end, uStart, uEnd)) {
+          return {
+            ok: false,
+            error: `"${occ.title}" (${occ.time}) overlaps the unavailable block.`,
+          };
+        }
+      }
+    }
+
+    // 6. Final overlap check on all eligible days
+    for (const day of eligibleCalendarDays) {
+      const dayOccs = expandedEligible.filter(
+        (t) => (t.occurrenceDateKey || t.dateKey) === day.dateKey
+      );
+      for (let i = 0; i < dayOccs.length; i++) {
+        const a = dayOccs[i];
+        const aIv = getTaskIntervalMinutes(a);
+        for (let j = i + 1; j < dayOccs.length; j++) {
+          const b = dayOccs[j];
+          const bIv = getTaskIntervalMinutes(b);
+          if (doTimeIntervalsOverlap(aIv.start, aIv.end, bIv.start, bIv.end)) {
+            return {
+              ok: false,
+              error: `Overlap on ${day.shortName} (${day.dateKey}): "${a.title}" and "${b.title}".`,
+            };
+          }
+        }
+      }
+    }
+
+    setTasks(candidateTasks);
+    persistActivityChanges(Array.from(upsertsMap.values()), Array.from(deleteIds));
+    zenAudio.playChime();
+    setStatusBanner(
+      `Week recalculated: ${payload.movedCount} moved, ${payload.removedCount} removed, ${payload.keptCount} kept.`
+    );
+    setIsRecalculateOpen(false);
+    return { ok: true };
+  };
+
   const handleResetData = () => {
     const oldTaskIds = tasks.map((t) => t.id);
     const oldHabitIds = habitSticks.map((h) => h.id);
@@ -1211,6 +1397,7 @@ export default function App() {
         }}
         onOpenAddTask={() => handleOpenAddTask()}
         onOpenAiBatch={() => setIsAiBatchOpen(true)}
+        onOpenRecalculateWeek={() => setIsRecalculateOpen(true)}
         onOpenUploadSchedule={() => setIsUploadScheduleOpen(true)}
         onOpenFocusTimer={() => setIsFocusTimerOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -1249,6 +1436,7 @@ export default function App() {
             onOpenAddTask={handleOpenAddTask}
             onOpenAiBatch={() => setIsAiBatchOpen(true)}
             onOpenUploadSchedule={() => setIsUploadScheduleOpen(true)}
+            onOpenRecalculateWeek={() => setIsRecalculateOpen(true)}
             onRemoveAllBatchActivities={handleRemoveAllBatchActivities}
             weekDays={weekDays}
             weekOffset={weekOffset}
@@ -1394,6 +1582,16 @@ export default function App() {
         onClose={() => setIsUploadScheduleOpen(false)}
         onAddBatchActivities={handleUploadScheduleActivities}
         weekDays={weekDays}
+      />
+
+      {/* Recalculate Week Modal */}
+      <RecalculateWeekModal
+        isOpen={isRecalculateOpen}
+        onClose={() => setIsRecalculateOpen(false)}
+        tasks={tasks}
+        weekDays={weekDays}
+        weekOffset={weekOffset}
+        onApplyRecalculation={handleApplyRecalculation}
       />
 
       {/* Recurring Action Scope Modal (Task 1: This occurrence only vs All future occurrences) */}
